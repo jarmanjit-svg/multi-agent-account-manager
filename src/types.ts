@@ -329,6 +329,7 @@ export interface AppSettings {
   uiZoomPercent?: number;
   downloadDirectory?: string;
   replyNotificationEnabled?: boolean;
+  quotaAlertEnabled?: boolean;
   replySoundEnabled?: boolean;
   replySoundPreset?: string;
   replySoundVolume?: number;

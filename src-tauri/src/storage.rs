@@ -764,6 +764,8 @@ pub struct AppSettings {
   #[serde(default = "default_true")]
   pub reply_notification_enabled: bool,
   #[serde(default = "default_true")]
+  pub quota_alert_enabled: bool,
+  #[serde(default = "default_true")]
   pub reply_sound_enabled: bool,
   #[serde(default = "default_reply_sound_preset")]
   pub reply_sound_preset: String,
@@ -821,6 +823,7 @@ impl Default for AppSettings {
       silent_sync_interval_mins: default_silent_sync_interval_mins(),
       enable_protocol_transport: true,
       reply_notification_enabled: true,
+      quota_alert_enabled: true,
       reply_sound_enabled: true,
       reply_sound_preset: default_reply_sound_preset(),
       reply_sound_volume: default_reply_sound_volume(),

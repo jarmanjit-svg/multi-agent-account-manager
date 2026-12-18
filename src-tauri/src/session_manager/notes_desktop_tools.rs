@@ -2946,6 +2946,7 @@ impl SessionManager {
     enable_protocol_transport: Option<bool>,
     ui_zoom_percent: Option<u16>,
     reply_notification_enabled: Option<bool>,
+    quota_alert_enabled: Option<bool>,
     reply_sound_enabled: Option<bool>,
     reply_sound_preset: Option<String>,
     reply_sound_volume: Option<u8>,
@@ -3048,6 +3049,8 @@ impl SessionManager {
         .unwrap_or_else(|| normalize_ui_zoom_percent(previous.ui_zoom_percent));
       let next_reply_notif =
         reply_notification_enabled.unwrap_or(previous.reply_notification_enabled);
+      let next_quota_alert =
+        quota_alert_enabled.unwrap_or(previous.quota_alert_enabled);
       let next_reply_sound = reply_sound_enabled.unwrap_or(previous.reply_sound_enabled);
       let next_reply_preset = reply_sound_preset
         .as_deref()
@@ -3111,6 +3114,7 @@ impl SessionManager {
       locked.store.settings.enable_protocol_transport = next_protocol;
       locked.store.settings.ui_zoom_percent = next_ui_zoom;
       locked.store.settings.reply_notification_enabled = next_reply_notif;
+      locked.store.settings.quota_alert_enabled = next_quota_alert;
       locked.store.settings.reply_sound_enabled = next_reply_sound;
       locked.store.settings.reply_sound_preset = next_reply_preset;
       locked.store.settings.reply_sound_volume = next_reply_volume;

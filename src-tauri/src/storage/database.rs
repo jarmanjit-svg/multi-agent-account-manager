@@ -1,4 +1,7 @@
 use super::*;
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use rusqlite::{params, Connection, TransactionBehavior};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
@@ -33,6 +36,192 @@ struct Index {
 struct Database {
   connection: Connection,
   index: Index,
+  cipher: PayloadCipher,
+}
+
+/// 本地 payload 加密：AES-256-GCM，主密钥存数据目录 store.key
+/// （Windows 上经 DPAPI 保护）。存储格式 "enc1:" + base64(nonce||ciphertext)，
+/// nonce 由 SHA256(key||plaintext) 确定性派生，同一明文密文不变，
+/// 使现有 fingerprint 索引（对存储串取哈希）继续有效。
+/// 无前缀的旧明文 payload 读取时原样兼容，写入时一律加密，无痛迁移。
+const ENC_PREFIX: &str = "enc1:";
+const KEY_FILE: &str = "store.key";
+
+#[derive(Clone)]
+struct PayloadCipher {
+  key: [u8; 32],
+}
+
+impl PayloadCipher {
+  fn encrypt(&self, plaintext: &str) -> DbResult<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(self.key);
+    hasher.update(plaintext.as_bytes());
+    let digest = hasher.finalize();
+    let nonce = Nonce::from_slice(&digest[..12]);
+    let cipher = Aes256Gcm::new_from_slice(&self.key)
+      .map_err(|_| "初始化本地加密器失败".to_string())?;
+    let ciphertext = cipher
+      .encrypt(nonce, plaintext.as_bytes())
+      .map_err(|_| "本地数据加密失败".to_string())?;
+    let mut blob = Vec::with_capacity(12 + ciphertext.len());
+    blob.extend_from_slice(&digest[..12]);
+    blob.extend_from_slice(&ciphertext);
+    Ok(format!("{ENC_PREFIX}{}", BASE64.encode(blob)))
+  }
+
+  fn decrypt(&self, stored: &str) -> DbResult<String> {
+    let Some(encoded) = stored.strip_prefix(ENC_PREFIX) else {
+      return Ok(stored.to_string());
+    };
+    let blob = BASE64
+      .decode(encoded)
+      .map_err(|_| "本地加密数据损坏（编码无效），已停止写入并保留原文件".to_string())?;
+    if blob.len() <= 12 {
+      return Err("本地加密数据损坏（长度不足），已停止写入并保留原文件".into());
+    }
+    let cipher = Aes256Gcm::new_from_slice(&self.key)
+      .map_err(|_| "初始化本地解密器失败".to_string())?;
+    let plaintext = cipher
+      .decrypt(Nonce::from_slice(&blob[..12]), &blob[12..])
+      .map_err(|_| {
+        "本地数据解密失败（密钥不匹配或数据损坏），已停止写入并保留原文件".to_string()
+      })?;
+    String::from_utf8(plaintext)
+      .map_err(|_| "本地加密数据损坏（非 UTF-8），已停止写入并保留原文件".into())
+  }
+}
+
+fn decrypt_payload(cipher: Option<&PayloadCipher>, stored: &str) -> DbResult<String> {
+  if stored.starts_with(ENC_PREFIX) {
+    let cipher = cipher.ok_or_else(|| {
+      "本地数据已加密但密钥文件 store.key 缺失，已停止写入并保留原文件".to_string()
+    })?;
+    cipher.decrypt(stored)
+  } else {
+    Ok(stored.to_string())
+  }
+}
+
+#[cfg(windows)]
+fn protect_key(raw: &[u8]) -> DbResult<Vec<u8>> {
+  use windows::Win32::Foundation::{LocalFree, HLOCAL};
+  use windows::Win32::Security::Cryptography::{
+    CryptProtectData, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN,
+  };
+  let input = CRYPT_INTEGER_BLOB {
+    cbData: raw.len() as u32,
+    pbData: raw.as_ptr() as *mut u8,
+  };
+  let mut output = CRYPT_INTEGER_BLOB::default();
+  unsafe {
+    CryptProtectData(
+      &input,
+      windows::core::PCWSTR::null(),
+      None,
+      None,
+      None,
+      CRYPTPROTECT_UI_FORBIDDEN,
+      &mut output,
+    )
+    .map_err(|error| format!("DPAPI 保护本地密钥失败：{error}"))?;
+    let protected =
+      std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+    let _ = LocalFree(Some(HLOCAL(output.pbData.cast())));
+    Ok(protected)
+  }
+}
+
+#[cfg(windows)]
+fn unprotect_key(stored: &[u8]) -> DbResult<Vec<u8>> {
+  use windows::Win32::Foundation::{LocalFree, HLOCAL};
+  use windows::Win32::Security::Cryptography::{
+    CryptUnprotectData, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN,
+  };
+  let input = CRYPT_INTEGER_BLOB {
+    cbData: stored.len() as u32,
+    pbData: stored.as_ptr() as *mut u8,
+  };
+  let mut output = CRYPT_INTEGER_BLOB::default();
+  unsafe {
+    CryptUnprotectData(
+      &input,
+      None,
+      None,
+      None,
+      None,
+      CRYPTPROTECT_UI_FORBIDDEN,
+      &mut output,
+    )
+    .map_err(|error| {
+      format!("DPAPI 解开本地密钥失败（密钥文件可能来自其他电脑/用户）：{error}")
+    })?;
+    let raw = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+    let _ = LocalFree(Some(HLOCAL(output.pbData.cast())));
+    Ok(raw)
+  }
+}
+
+#[cfg(not(windows))]
+fn protect_key(raw: &[u8]) -> DbResult<Vec<u8>> {
+  Ok(raw.to_vec())
+}
+
+#[cfg(not(windows))]
+fn unprotect_key(stored: &[u8]) -> DbResult<Vec<u8>> {
+  Ok(stored.to_vec())
+}
+
+/// 读取已存在的密钥；文件不存在返回 None，存在但损坏/解不开直接报错，
+/// 绝不静默生成新密钥覆盖（那会让已有加密数据永久不可读）。
+fn load_existing_cipher(directory: &Path) -> DbResult<Option<PayloadCipher>> {
+  let path = directory.join(KEY_FILE);
+  if !path.try_exists()? {
+    return Ok(None);
+  }
+  let stored = fs::read(&path)?;
+  let raw = unprotect_key(&stored)?;
+  let key: [u8; 32] = raw.try_into().map_err(|_| {
+    "本地密钥文件 store.key 损坏（长度异常），已停止写入并保留原文件".to_string()
+  })?;
+  Ok(Some(PayloadCipher { key }))
+}
+
+fn load_or_create_cipher(directory: &Path) -> DbResult<PayloadCipher> {
+  if let Some(cipher) = load_existing_cipher(directory)? {
+    return Ok(cipher);
+  }
+  use rand::RngCore;
+  let mut key = [0u8; 32];
+  rand::thread_rng().fill_bytes(&mut key);
+  let protected = protect_key(&key)?;
+  let path = directory.join(KEY_FILE);
+  let temp = directory.join(format!("{KEY_FILE}.tmp"));
+  fs::write(&temp, &protected)?;
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(&temp, fs::Permissions::from_mode(0o600));
+  }
+  fs::rename(&temp, &path)?;
+  Ok(PayloadCipher { key })
+}
+
+/// 数据库里是否已有加密 payload（用于区分「旧明文库首次升级」与「密钥丢失」）。
+fn has_encrypted_payload(connection: &Connection) -> DbResult<bool> {
+  for table in TABLES.iter().copied().chain(["messages", "tasks"]) {
+    let found: bool = connection.query_row(
+      &format!(
+        "SELECT EXISTS(SELECT 1 FROM {table} WHERE substr(payload,1,5)=?1)"
+      ),
+      [ENC_PREFIX],
+      |row| row.get(0),
+    )?;
+    if found {
+      return Ok(true);
+    }
+  }
+  Ok(false)
 }
 
 pub struct AccountStorage {
@@ -106,14 +295,17 @@ struct Writer<'a> {
   old: &'a Index,
   next: Index,
   messages: MessageWrites<'a>,
+  cipher: &'a PayloadCipher,
 }
 
 impl Writer<'_> {
   fn put(
     &mut self, table: &'static str, owner: &str, id: &str, position: usize, record: &impl Serialize,
   ) -> DbResult<()> {
-    let payload = serde_json::to_string(record)?;
+    let plaintext = serde_json::to_string(record)?;
+    let payload = self.cipher.encrypt(&plaintext)?;
     let key = (table, owner.to_owned(), id.to_owned());
+    // 指纹对存储串取哈希：旧明文行指纹与新密文不同，下次保存自动重写为密文完成迁移。
     let stamp = (position, Sha256::digest(payload.as_bytes()).into());
     if self.old.rows.get(&key) != Some(&stamp) {
       if table == "tasks" {
@@ -266,6 +458,7 @@ struct Reader<'a> {
   connection: &'a Connection,
   index: Index,
   full: bool,
+  cipher: &'a PayloadCipher,
 }
 
 impl Reader<'_> {
@@ -280,7 +473,7 @@ impl Reader<'_> {
       let position = row.get(1)?;
       let payload: String = row.get(2)?;
       self.index.rows.insert((table, owner.to_owned(), id), (position, Sha256::digest(payload.as_bytes()).into()));
-      items.push(serde_json::from_str(&payload)?);
+      items.push(serde_json::from_str(&self.cipher.decrypt(&payload)?)?);
     }
     Ok(items)
   }
@@ -301,7 +494,8 @@ impl Reader<'_> {
       let id: String = row.get(0)?;
       let position: usize = row.get(1)?;
       let payload: String = row.get(2)?;
-      let mut message: GroupChatMessage = serde_json::from_str(&payload)?;
+      let mut message: GroupChatMessage =
+        serde_json::from_str(&self.cipher.decrypt(&payload)?)?;
       if message.id != id || position != first + messages.len() {
         return Err("消息标识或顺序不匹配".into());
       }
@@ -309,7 +503,7 @@ impl Reader<'_> {
         self.index.rows.insert(("messages", owner.clone(), id.clone()), (position, Sha256::digest(payload.as_bytes()).into()));
       }
       if let Some(task) = row.get::<_, Option<String>>(3)? {
-        message.task = Some(serde_json::from_str(&task)?);
+        message.task = Some(serde_json::from_str(&self.cipher.decrypt(&task)?)?);
         if position >= start {
           self.index.rows.insert(("tasks", owner.clone(), id), (position, Sha256::digest(task.as_bytes()).into()));
         }
@@ -322,8 +516,10 @@ impl Reader<'_> {
     Ok(messages)
   }
 
-  fn load(connection: &Connection, full: bool) -> DbResult<(AccountsStoreFile, Index)> {
-    let mut reader = Reader { connection, full, index: Index::default() };
+  fn load(
+    connection: &Connection, full: bool, cipher: &PayloadCipher,
+  ) -> DbResult<(AccountsStoreFile, Index)> {
+    let mut reader = Reader { connection, full, index: Index::default(), cipher };
     let mut statement = connection.prepare("SELECT owner,first_live FROM threads")?;
     reader.index.starts = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
       .collect::<rusqlite::Result<_>>()?;
@@ -477,6 +673,19 @@ impl Database {
     connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;")?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    // 密钥：已有加密数据但密钥缺失/损坏时报错停写，绝不生成新密钥覆盖；
+    // 旧明文库（无 enc1: payload）首次升级时才生成新密钥，写入即迁移为密文。
+    let cipher = match load_existing_cipher(directory)? {
+      Some(cipher) => cipher,
+      None => {
+        if version == SCHEMA && has_encrypted_payload(&transaction)? {
+          return Err(
+            "本地数据已加密但密钥文件 store.key 缺失，已停止写入并保留原文件".into(),
+          );
+        }
+        load_or_create_cipher(directory)?
+      }
+    };
     let mut migrated = false;
     let (mut store, index) = match version {
       0 => {
@@ -490,9 +699,9 @@ impl Database {
         let mut source = if migrated { read_legacy(&legacy)? } else { AccountsStoreFile::default() };
         prepare_topics(&mut source);
         create_schema(&transaction)?;
-        let writer = Writer { connection: &transaction, old: &Index::default(), next: Index::default(), messages: MessageWrites::All };
+        let writer = Writer { connection: &transaction, old: &Index::default(), next: Index::default(), messages: MessageWrites::All, cipher: &cipher };
         writer.write(&source)?;
-        let (copy, index) = Reader::load(&transaction, true)?;
+        let (copy, index) = Reader::load(&transaction, true, &cipher)?;
         if copy != source {
           return Err("账号数据导入校验失败".into());
         }
@@ -502,7 +711,7 @@ impl Database {
         }
         (copy, index)
       }
-      SCHEMA => Reader::load(&transaction, false)?,
+      SCHEMA => Reader::load(&transaction, false, &cipher)?,
       _ => return Err("数据库版本不兼容，请使用更新版本的叠号".into()),
     };
     transaction.commit()?;
@@ -513,7 +722,7 @@ impl Database {
       }
       trim_cache(&mut store);
     }
-    let mut database = Self { connection, index };
+    let mut database = Self { connection, index, cipher };
     if recover_interrupted(&mut store) {
       database.save(&mut store, MessageWrites::All)?;
     }
@@ -526,7 +735,7 @@ impl Database {
       self.filter_history(store)?;
     }
     let transaction = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let writer = Writer { connection: &transaction, old: &self.index, next: Index::default(), messages };
+    let writer = Writer { connection: &transaction, old: &self.index, next: Index::default(), messages, cipher: &self.cipher };
     let next = writer.write(store)?;
     transaction.commit()?;
     self.index = next;
@@ -595,7 +804,8 @@ impl AccountStorage {
       if start == 0 {
         continue;
       }
-      let mut history = Self::read_history(&database.connection, &owner, start, start)?;
+      let mut history =
+        Self::read_history(&database.connection, Some(&database.cipher), &owner, start, start)?;
       history.append(messages);
       *messages = history;
     }
@@ -604,16 +814,23 @@ impl AccountStorage {
 
   pub fn find_sync_blob_sha256(&self, safe_name: &str) -> Option<String> {
     let database = self.database.as_ref()?.lock().ok()?;
+    // payload 已加密，无法再用 instr 在库内搜索；全表读出解密后匹配。
     let mut statement = database
       .connection
-      .prepare_cached("SELECT payload FROM messages WHERE instr(payload, ?1) > 0")
+      .prepare_cached("SELECT payload FROM messages")
       .ok()?;
-    let mut rows = statement.query([safe_name]).ok()?;
+    let mut rows = statement.query([]).ok()?;
     while let Ok(Some(row)) = rows.next() {
       let Ok(payload) = row.get::<_, String>(0) else {
         continue;
       };
-      let Ok(message) = serde_json::from_str::<GroupChatMessage>(&payload) else {
+      let Ok(plaintext) = database.cipher.decrypt(&payload) else {
+        continue;
+      };
+      if !plaintext.contains(safe_name) {
+        continue;
+      }
+      let Ok(message) = serde_json::from_str::<GroupChatMessage>(&plaintext) else {
         continue;
       };
       if let Some(sha) = message.media.into_iter().find_map(|m| {
@@ -643,11 +860,16 @@ impl AccountStorage {
     if before == 0 || before > start {
       return Err("当前会话已变更，请重新加载".into());
     }
-    Self::read_history(&transaction, owner, before, 40)
+    let cipher = load_existing_cipher(directory).map_err(|error| error.to_string())?;
+    Self::read_history(&transaction, cipher.as_ref(), owner, before, 40)
   }
 
   fn read_history(
-    connection: &Connection, owner: &str, before: usize, limit: usize,
+    connection: &Connection,
+    cipher: Option<&PayloadCipher>,
+    owner: &str,
+    before: usize,
+    limit: usize,
   ) -> Result<Vec<GroupChatMessage>, String> {
     let mut statement = connection.prepare_cached(
       "SELECT m.payload,t.payload FROM messages m
@@ -661,8 +883,18 @@ impl AccountStorage {
     let mut messages = Vec::new();
     for row in rows {
       let (payload, task) = row.map_err(|error| error.to_string())?;
-      let mut message: GroupChatMessage = serde_json::from_str(&payload).map_err(|error| error.to_string())?;
-      message.task = task.as_deref().map(serde_json::from_str).transpose().map_err(|error| error.to_string())?;
+      let plaintext =
+        decrypt_payload(cipher, &payload).map_err(|error| error.to_string())?;
+      let mut message: GroupChatMessage =
+        serde_json::from_str(&plaintext).map_err(|error| error.to_string())?;
+      message.task = task
+        .as_deref()
+        .map(|stored| {
+          let task_plaintext =
+            decrypt_payload(cipher, stored).map_err(|error| error.to_string())?;
+          serde_json::from_str(&task_plaintext).map_err(|error| error.to_string())
+        })
+        .transpose()?;
       messages.push(message);
     }
     if messages.len() != limit.min(before) {
@@ -906,5 +1138,88 @@ mod tests {
     assert!(notice.is_some());
     assert!(storage.error().is_some());
     assert!(storage.save(&mut store, MessageWrites::All).is_err());
+  }
+  #[test]
+  fn payload_cipher_roundtrip_and_plaintext_compat() {
+    let cipher = PayloadCipher { key: [7u8; 32] };
+    let plaintext = "{\"apiKey\":\"secret-value\"}";
+    let stored = cipher.encrypt(plaintext).unwrap();
+    assert!(stored.starts_with(ENC_PREFIX));
+    assert!(!stored.contains("secret-value"));
+    // 确定性 nonce：同一明文密文不变，fingerprint 索引稳定
+    assert_eq!(stored, cipher.encrypt(plaintext).unwrap());
+    assert_eq!(cipher.decrypt(&stored).unwrap(), plaintext);
+    // 旧明文 payload 原样兼容
+    assert_eq!(cipher.decrypt(plaintext).unwrap(), plaintext);
+    assert_eq!(decrypt_payload(None, plaintext).unwrap(), plaintext);
+    // 无密钥读密文报错，不静默
+    assert!(decrypt_payload(None, &stored).is_err());
+    // 错误密钥解密失败
+    let wrong = PayloadCipher { key: [9u8; 32] };
+    assert!(wrong.decrypt(&stored).is_err());
+  }
+
+  #[test]
+  fn saved_payloads_are_encrypted_and_legacy_plaintext_migrates() {
+    let dir = TempDir::new("encrypt");
+    let legacy = dir.0.join("accounts.json");
+    let (mut storage, mut store, notice) = AccountStorage::open(&legacy);
+    assert!(notice.is_none());
+    store.group_chats.push(make_group(
+      "g1",
+      vec![make_msg("m1", "user", "top-secret-content", GroupReplyStatus::Done)],
+    ));
+    storage.save(&mut store, MessageWrites::All).unwrap();
+    assert!(dir.0.join(KEY_FILE).exists());
+    drop(storage);
+
+    let connection = Connection::open(dir.0.join("accounts.db")).unwrap();
+    let payload: String = connection
+      .query_row("SELECT payload FROM messages WHERE id='m1'", [], |row| row.get(0))
+      .unwrap();
+    assert!(payload.starts_with(ENC_PREFIX), "payload 应带 enc1: 前缀: {payload}");
+    assert!(!payload.contains("top-secret-content"));
+
+    // 模拟旧版明文行：直接改回明文，重开应兼容读取，再保存自动迁移为密文
+    let cipher = load_existing_cipher(&dir.0).unwrap().unwrap();
+    let plaintext = cipher.decrypt(&payload).unwrap();
+    connection
+      .execute("UPDATE messages SET payload=?1 WHERE id='m1'", [&plaintext])
+      .unwrap();
+    drop(connection);
+
+    let (mut storage, mut restored, notice) = AccountStorage::open(&legacy);
+    assert!(notice.is_none());
+    assert_eq!(restored.group_chats[0].messages[0].content, "top-secret-content");
+    storage.save(&mut restored, MessageWrites::All).unwrap();
+    drop(storage);
+
+    let connection = Connection::open(dir.0.join("accounts.db")).unwrap();
+    let migrated: String = connection
+      .query_row("SELECT payload FROM messages WHERE id='m1'", [], |row| row.get(0))
+      .unwrap();
+    assert!(migrated.starts_with(ENC_PREFIX));
+    assert!(!migrated.contains("top-secret-content"));
+  }
+
+  #[test]
+  fn missing_key_with_encrypted_data_stops_writes() {
+    let dir = TempDir::new("missing-key");
+    let legacy = dir.0.join("accounts.json");
+    let (mut storage, mut store, _) = AccountStorage::open(&legacy);
+    store.group_chats.push(make_group(
+      "g1",
+      vec![make_msg("m1", "user", "hello", GroupReplyStatus::Done)],
+    ));
+    storage.save(&mut store, MessageWrites::All).unwrap();
+    drop(storage);
+    fs::remove_file(dir.0.join(KEY_FILE)).unwrap();
+
+    let (mut storage, mut store, notice) = AccountStorage::open(&legacy);
+    assert!(notice.is_some());
+    assert!(storage.error().is_some());
+    assert!(storage.save(&mut store, MessageWrites::All).is_err());
+    // 不应静默生成新密钥
+    assert!(!dir.0.join(KEY_FILE).exists());
   }
 }

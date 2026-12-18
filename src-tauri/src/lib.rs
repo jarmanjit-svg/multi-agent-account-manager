@@ -1365,6 +1365,7 @@ async fn update_app_settings(
   enable_protocol_transport: Option<bool>,
   ui_zoom_percent: Option<u16>,
   reply_notification_enabled: Option<bool>,
+  quota_alert_enabled: Option<bool>,
   reply_sound_enabled: Option<bool>,
   reply_sound_preset: Option<String>,
   reply_sound_volume: Option<u8>,
@@ -1396,6 +1397,7 @@ async fn update_app_settings(
       enable_protocol_transport,
       ui_zoom_percent,
       reply_notification_enabled,
+      quota_alert_enabled,
       reply_sound_enabled,
       reply_sound_preset,
       reply_sound_volume,
@@ -1426,6 +1428,40 @@ async fn translate_text(
   mgr
     .translate_text(&app, &text, target_lang_override.as_deref())
     .await
+}
+
+/// 通用桌面通知（额度预警等前端触发场景复用回复通知的系统通道）。
+#[tauri::command]
+async fn show_desktop_notification(
+  app: AppHandle,
+  webview: tauri::Webview,
+  title: String,
+  body: String,
+) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以发送桌面通知".to_string());
+  }
+  let title: String = title.chars().take(120).collect();
+  let body: String = body.chars().take(300).collect();
+  tokio::task::spawn_blocking(move || -> Result<(), String> {
+    use tauri_plugin_notification::{NotificationExt, PermissionState};
+    let notif = app.notification();
+    let mut perm = notif.permission_state().unwrap_or(PermissionState::Denied);
+    if matches!(perm, PermissionState::Prompt | PermissionState::PromptWithRationale) {
+      perm = notif.request_permission().unwrap_or(PermissionState::Denied);
+    }
+    if perm != PermissionState::Granted {
+      return Err("系统通知权限未授予".to_string());
+    }
+    notif
+      .builder()
+      .title(title)
+      .body(body)
+      .show()
+      .map_err(|e| format!("发送桌面通知失败: {e}"))
+  })
+  .await
+  .map_err(|_| "通知任务异常".to_string())?
 }
 
 #[tauri::command]
@@ -3490,6 +3526,7 @@ pub fn run() {
       update_app_settings,
       translate_text,
       test_reply_notification,
+      show_desktop_notification,
       switch_direct_chat_topic,
       delete_direct_chat_topic,
       save_prompt_template,

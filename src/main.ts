@@ -581,6 +581,7 @@ type ModalMode =
       downloadDirectory: string;
       pickingDownloadDirectory?: boolean;
       replyNotificationEnabled: boolean;
+      quotaAlertEnabled: boolean;
       replySoundEnabled: boolean;
       replySoundPreset: string;
       replySoundVolume: number;
@@ -2358,7 +2359,45 @@ function acceptSnapshot(nextSnap: ManagerSnapshot): boolean {
     return false;
   }
   snapshot = nextSnap;
+  checkQuotaAlerts(nextSnap);
   return true;
+}
+
+// 额度预警：账号状态从 normal/extra 跌入 low/critical 时提醒一次，
+// 同一账号同一状态不重复报，恢复 normal/extra 后重置。首次快照只建基线不报。
+const quotaAlertStates = new Map<string, QuotaStatus>();
+let quotaAlertSeeded = false;
+function checkQuotaAlerts(state: ManagerSnapshot): void {
+  const enabled = state.settings.quotaAlertEnabled ?? true;
+  const seen = new Set<string>();
+  for (const acc of state.accounts) {
+    const key = `${acc.providerId}:${acc.uuid}`;
+    seen.add(key);
+    const status = resolveQuotaState(acc).status;
+    const prev = quotaAlertStates.get(key);
+    quotaAlertStates.set(key, status);
+    if (!quotaAlertSeeded || !enabled || prev === status) continue;
+    const wasOk = prev === undefined || prev === "normal" || prev === "extra";
+    const worsened =
+      (status === "low" && wasOk) ||
+      (status === "critical" && prev !== "critical");
+    if (!worsened) continue;
+    const name = acc.alias?.trim() || acc.uuid.slice(0, 8);
+    const detail = acc.quotaText?.trim() ? `（${acc.quotaText.trim()}）` : "";
+    const message =
+      status === "critical"
+        ? t("额度预警：{0} 额度已用尽{1}", name, detail)
+        : t("额度预警：{0} 额度偏低{1}", name, detail);
+    showInlineNotice(message);
+    void invoke("show_desktop_notification", {
+      title: t("叠号 · 额度预警"),
+      body: message,
+    }).catch(() => {});
+  }
+  for (const key of [...quotaAlertStates.keys()]) {
+    if (!seen.has(key)) quotaAlertStates.delete(key);
+  }
+  quotaAlertSeeded = true;
 }
 let proLicenseStatus: ProLicenseStatusSnapshot | null = null;
 let proPluginAvailable = false;
@@ -8858,6 +8897,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <label class="setting-row" for="modal-reply-notification-checkbox">
           <span class="setting-label">${tHtml("AI 回复时弹出系统通知")}</span>
           <input id="modal-reply-notification-checkbox" class="setting-checkbox" type="checkbox" ${modal.replyNotificationEnabled ? "checked" : ""} ${saving ? "disabled" : ""} />
+        </label>
+        <label class="setting-row" for="modal-quota-alert-checkbox">
+          <span class="setting-label">${tHtml("额度预警（账号额度偏低/用尽时提醒）")}</span>
+          <input id="modal-quota-alert-checkbox" class="setting-checkbox" type="checkbox" ${modal.quotaAlertEnabled ? "checked" : ""} ${saving ? "disabled" : ""} />
         </label>
         <label class="setting-row" for="modal-reply-sound-checkbox">
           <span class="setting-label">${tHtml("AI 回复时播放提示音")}</span>
@@ -19759,6 +19802,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       uiZoomPercent: clampUiZoomPercent(state.settings.uiZoomPercent),
       downloadDirectory: state.settings.downloadDirectory ?? "",
       replyNotificationEnabled: state.settings.replyNotificationEnabled ?? true,
+      quotaAlertEnabled: state.settings.quotaAlertEnabled ?? true,
       replySoundEnabled: state.settings.replySoundEnabled ?? true,
       replySoundPreset: resolveReplySoundPreset(state.settings.replySoundPreset).id,
       replySoundVolume: Math.max(10, Math.min(100, state.settings.replySoundVolume ?? 85)),
@@ -23764,6 +23808,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.replyNotificationEnabled = (ev.currentTarget as HTMLInputElement).checked;
     }
   });
+  document.querySelector<HTMLInputElement>("#modal-quota-alert-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") {
+      modal.quotaAlertEnabled = (ev.currentTarget as HTMLInputElement).checked;
+    }
+  });
   document.querySelector<HTMLInputElement>("#modal-reply-sound-checkbox")?.addEventListener("change", (ev) => {
     if (modal.kind === "settings") {
       modal.replySoundEnabled = (ev.currentTarget as HTMLInputElement).checked;
@@ -26005,6 +26054,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           enableProtocolTransport: currentModal.enableProtocolTransport,
           uiZoomPercent: currentModal.uiZoomPercent,
           replyNotificationEnabled: currentModal.replyNotificationEnabled,
+          quotaAlertEnabled: currentModal.quotaAlertEnabled,
           replySoundEnabled: currentModal.replySoundEnabled,
           replySoundPreset: currentModal.replySoundPreset,
           replySoundVolume: currentModal.replySoundVolume,
