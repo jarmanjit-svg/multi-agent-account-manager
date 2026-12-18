@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, copyFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join, resolve } from "node:path";
@@ -21,6 +22,7 @@ const TARGET_ASSETS = {
     binName: "sing-box.exe",
     outName: "sing-box-x86_64-pc-windows-msvc.exe",
     isZip: true,
+    sha256: "41b9cc397ca6a0b364b3ac7abb6ce4fcc2fd925fde11b99e68441176a7014d0a",
   },
 };
 
@@ -69,6 +71,13 @@ async function fetchBinaryForTarget(target, binDir) {
     throw new Error(`Failed to download ${url}: HTTP ${resp.status}`);
   }
   const bytes = Buffer.from(await resp.arrayBuffer());
+  if (spec.sha256) {
+    const actual = createHash("sha256").update(bytes).digest("hex");
+    if (actual !== spec.sha256) {
+      throw new Error(`sing-box checksum mismatch for ${target}: expected ${spec.sha256}, got ${actual}`);
+    }
+    console.log(`[sing-box] sha256 verified for ${target}`);
+  }
   const tmpDir = join(binDir, `.tmp-${target}`);
   rmSync(tmpDir, { recursive: true, force: true });
   mkdirSync(tmpDir, { recursive: true });
