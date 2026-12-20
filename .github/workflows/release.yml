@@ -15,7 +15,7 @@ on:
       - "website/**"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   windows:
@@ -46,3 +46,45 @@ jobs:
           name: windows-x64-nsis
           path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
           if-no-files-found: error
+      # 发布 GitHub Release + latest.json，应用内自动更新从
+      # releases/latest/download/latest.json 读取（updater.rs LatestManifest）。
+      - name: Publish GitHub Release with latest.json
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $conf = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          $version = $conf.version
+          $tag = "v$version"
+          $setup = Get-ChildItem "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          if (-not $setup) { throw "setup.exe not found" }
+          # Release 资产名用纯 ASCII，避免中文文件名在下载 URL 中被转义/改名
+          $assetName = "diehao-selfbuild_${version}_x64-setup.exe"
+          Copy-Item $setup.FullName $assetName
+          $sha256 = (Get-FileHash $assetName -Algorithm SHA256).Hash.ToLower()
+          $size = (Get-Item $assetName).Length
+          $notes = "叠号自建版 $version（纯开源构建，无 Pro 代码、遥测默认关）。本地数据加密存储、额度预警、自动更新接通。"
+          $manifest = [ordered]@{
+            version = $version
+            notes = $notes
+            pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            release_page_url = "https://github.com/${{ github.repository }}/releases/tag/$tag"
+            platforms = [ordered]@{
+              windows = [ordered]@{
+                url = "https://github.com/${{ github.repository }}/releases/download/$tag/$assetName"
+                sha256 = $sha256
+                filename = $assetName
+                size = $size
+              }
+            }
+          }
+          $manifest | ConvertTo-Json -Depth 5 | Set-Content latest.json -Encoding utf8
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $assetName latest.json --clobber
+            gh release edit $tag --notes $notes
+          } else {
+            gh release create $tag $assetName latest.json --title "叠号自建版 $tag" --notes $notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh release failed with exit code $LASTEXITCODE" }
