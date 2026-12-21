@@ -6680,31 +6680,50 @@ async fn send_on_connected_muse(
     chat_json["session_id"] = serde_json::Value::String(sid.to_string());
   }
   let chat_body = chat_json.to_string();
-  let stream_sid = conn.alloc_stream_id();
   if let Some(checkpoint) = checkpoint {
     if let Err(error) = checkpoint(true).await {
       return ProtocolOutcome::FallbackWebView(error);
     }
   }
-  if let Err(e) = conn
-    .send_request_with_id(stream_sid, SERVICE_DAEMON, "POST", "/chat/stream", chat_body.as_bytes())
-    .await
-  {
-    return ProtocolOutcome::FallbackWebView(format!("Muse chat.stream 发送失败: {e}"));
-  }
 
-  stream_muse_reply_with_session(
-    conn,
-    proxy_url,
-    cookie_header,
-    node_id,
-    clean_sid.map(ToString::to_string),
-    progress_tx,
-    HashSet::new(),
-    Some(stream_sid),
-    auto_approve,
-  )
-  .await
+  // chat.stream 是消息的唯一发送调用（无单独落库请求）。服务器回
+  // startup_not_ready 表示 daemon 尚未启动完成、请求在处理前被拒，
+  // 消息未被接受，故可安全重试：复用同一 node_id 与请求体，只换 stream id。
+  const STARTUP_RETRY_DELAYS_SECS: [u64; 3] = [3, 6, 10];
+  let mut attempt = 0usize;
+  loop {
+    let stream_sid = conn.alloc_stream_id();
+    if let Err(e) = conn
+      .send_request_with_id(stream_sid, SERVICE_DAEMON, "POST", "/chat/stream", chat_body.as_bytes())
+      .await
+    {
+      return ProtocolOutcome::FallbackWebView(format!("Muse chat.stream 发送失败: {e}"));
+    }
+
+    let outcome = stream_muse_reply_with_session(
+      conn,
+      proxy_url,
+      cookie_header,
+      node_id.clone(),
+      clean_sid.map(ToString::to_string),
+      progress_tx.clone(),
+      HashSet::new(),
+      Some(stream_sid),
+      auto_approve,
+    )
+    .await;
+
+    let is_startup_not_ready = matches!(
+      &outcome,
+      ProtocolOutcome::FallbackWebView(msg) if msg.contains("startup_not_ready")
+    );
+    if is_startup_not_ready && attempt < STARTUP_RETRY_DELAYS_SECS.len() {
+      tokio::time::sleep(Duration::from_secs(STARTUP_RETRY_DELAYS_SECS[attempt])).await;
+      attempt += 1;
+      continue;
+    }
+    return outcome;
+  }
 }
 
 pub async fn resolve_approval_and_resume_in_session(
