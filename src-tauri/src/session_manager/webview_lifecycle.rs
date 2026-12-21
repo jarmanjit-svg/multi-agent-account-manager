@@ -5024,6 +5024,17 @@ impl SessionManager {
     }
     let should_push_auth = became_authenticated && !suppressed_by_recent_sync;
 
+    // 识别到邮箱身份时记录到 email（哪怕 alias 已被用户改成自定义名字，
+    // 也不覆盖 alias，只补邮箱对应关系）。
+    if let Some(raw_id) = identity_opt.as_deref() {
+      let cleaned = raw_id.trim();
+      if crate::storage::looks_like_email(cleaned)
+        && target.email.as_deref() != Some(cleaned)
+      {
+        target.email = Some(cleaned.to_string());
+        changed = true;
+      }
+    }
     if target.auto_alias {
       if let Some(raw_id) = identity_opt {
         let cleaned = raw_id.trim();

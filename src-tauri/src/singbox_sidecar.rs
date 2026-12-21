@@ -3713,6 +3713,7 @@ default            192.168.1.1        UGScIg                en0
       alias: "A45".to_string(),
       created_at_ms: 0,
       auto_alias: false,
+      email: None,
       proxy_url: None,
       proxy_via_relay: false,
       proxy_pool_id: Some("pool_1".to_string()),

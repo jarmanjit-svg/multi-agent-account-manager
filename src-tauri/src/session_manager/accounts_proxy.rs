@@ -209,6 +209,11 @@ impl SessionManager {
       let new_record = AccountRecord {
         provider_id: provider_id.clone(),
         uuid: uuid.clone(),
+        email: if crate::storage::looks_like_email(&alias) {
+          Some(alias.clone())
+        } else {
+          None
+        },
         alias,
         created_at_ms: now_ms(),
         auto_alias,
@@ -624,6 +629,10 @@ impl SessionManager {
       .ok_or_else(|| "未找到匹配的账号记录".to_string())?;
     let mut updated = locked.store.accounts[index].clone();
     if !alias.is_empty() {
+      // 改名只动 alias；旧 alias 若是邮箱，先存进 email 保留对应关系，不丢。
+      if updated.email.is_none() && crate::storage::looks_like_email(&updated.alias) {
+        updated.email = Some(updated.alias.clone());
+      }
       updated.alias = alias.to_string();
       updated.auto_alias = false;
     }

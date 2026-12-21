@@ -5124,6 +5124,7 @@ function renderDesktopContactsTab(
                                     : acc.quotaText ? tBackend(acc.quotaText) : ""
                                   : "";
                             const subParts = [
+                              acc.email && acc.email !== acc.alias ? acc.email : "",
                               statusSub,
                               poolRouteText,
                               usesNativeDirectStage(acc) ? t("⚡协议") : t("网页"),
@@ -5140,6 +5141,7 @@ function renderDesktopContactsTab(
                                 <div class="wx-contact-meta">
                                   <div class="wx-contact-name-row">
                                     <span class="wx-contact-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+                                    <button class="rename-pill-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("给这个账号起个名字")}" type="button">${ICON_EDIT}<span>${tHtml("改名")}</span></button>
                                   </div>
                                   <div class="wx-contact-sub ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(subParts.join(" · ") || t("点击打开会话"))}</div>
                                   ${renderSidebarQuotaStrip(acc, sidebarQuota)}
@@ -5758,6 +5760,7 @@ function renderDesktopDetailDrawer(
             <span class="wx-drawer-name" title="${escapeHtml(localizeAccountAlias(acc.alias))}">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
             <span class="wx-brand-tag">${escapeHtml(prov ? localizeProviderShortName(prov) : acc.providerId)}</span>
           </div>
+          ${acc.email ? `<div class="wx-drawer-kv"><span>${tHtml("登录邮箱")}</span><strong title="${escapeHtml(acc.email)}">${escapeHtml(acc.email)}</strong></div>` : ""}
           <div class="wx-drawer-kv"><span>${tHtml("运行模式")}</span><strong>${acc.providerId === "cue" || acc.providerId === "dot" || acc.providerId === "gemini" ? t("⚡ 纯原生协议") : lightweight ? t("⚡ 轻量原生协议") : t("网页隔离模式")}</strong></div>
           <div class="wx-drawer-kv"><span>${tHtml("账号状态")}</span><strong class="${presence.state === "offline" || presence.state === "limited" ? "text-warn" : ""}" title="${escapeHtml(`${presence.label}${presence.resetText ? ` (${presence.resetText})` : ""}`)}">${escapeHtml(presence.label)}${presence.resetText ? ` (${escapeHtml(presence.resetText)})` : ""}</strong></div>
           ${cookieExp ? `<div class="wx-drawer-kv"><span>Cookie</span><strong class="${cookieExp.tone === "critical" || cookieExp.tone === "expired" ? "text-warn" : ""}" title="${escapeHtml(cookieExp.tooltip)}">${escapeHtml(cookieExp.shortText)}</strong></div>` : ""}
@@ -9307,7 +9310,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       : t("账号设置");
     const aliasPlaceholder = creating
       ? t("备注名称（留空则自动获取登录邮箱）")
-      : t("备注名称（留空保留原备注）");
+      : modal.kind === "rename" && modal.account.email
+        ? t("给这个账号起个名字（邮箱：{0}，留空保留原名）", modal.account.email)
+        : t("备注名称（留空保留原备注）");
     const testRes = modal.proxyTestResult;
     const proxyRotating = Boolean(modal.proxyRotating);
     const renameAcc = modal.kind === "rename" ? modal.account : null;
@@ -12032,12 +12037,14 @@ function renderAccountRowHtml(
         <div class="account-meta">
           <div class="account-alias-row">
             <span class="account-alias" title="${escapeHtml(localizeAccountAlias(acc.alias))}">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+            <button class="rename-pill-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("给这个账号起个名字")}" type="button">${ICON_EDIT}<span>${tHtml("改名")}</span></button>
             ${proxyBadgeHtml}
             ${(acc.providerId === "hark" || acc.providerId === "muse") && acc.lightweightChat ? `<span class="proxy-badge lightweight-pill" title="${tHtml("已开启原生轻量单聊")}">${tHtml("轻量")}</span>` : ""}
             ${shortcutHint}
             ${timezoneBadgeHtml}
             ${alertBadgeHtml}
           </div>
+          ${acc.email && acc.email !== acc.alias ? `<div class="account-email-sub" title="${escapeHtml(acc.email)}">${escapeHtml(acc.email)}</div>` : ""}
           ${showManualAliasHint ? `<div class="alias-manual-hint"><span>${tHtml("未获取到邮箱")}</span><button class="inline-rename-link" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("手动改名")}</button></div>` : ""}
           ${compactSubHtml}
           ${!hasDetail && !isLoggedOut && !hasPageError && !switching && cookieInfo ? `<div class="cookie-expiry-line inline ${cookieInfo.tone}" title="${escapeHtml(cookieInfo.tooltip)}"><span class="cookie-expiry-dot"></span><span>${escapeHtml(cookieInfo.shortText)}</span></div>` : ""}
@@ -23065,7 +23072,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         await setModal({
           kind: "rename",
           account: acc,
-          draft: acc.autoAlias ? "" : acc.alias,
+          draft: acc.autoAlias || (acc.email && acc.alias === acc.email) ? "" : acc.alias,
           proxyDraft: acc.proxyUrl ?? "",
           proxyViaRelayDraft: Boolean(acc.proxyViaRelay),
           proxyPoolIdDraft: acc.proxyPoolId ?? "",

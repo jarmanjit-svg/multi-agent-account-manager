@@ -438,6 +438,7 @@ export interface AccountRecord {
   alias: string;
   createdAtMs: number;
   autoAlias: boolean;
+  email?: string | null;
   proxyUrl: string | null;
   proxyViaRelay?: boolean;
   proxyPoolId?: string | null;

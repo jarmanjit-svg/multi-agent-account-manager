@@ -949,6 +949,23 @@ pub struct CueAgentProfile {
   pub role_prompt: Option<String>,
 }
 
+/// 粗判字符串是否像邮箱（本地部分@域名.后缀，无空白）。仅用于把旧 alias 里的
+/// 邮箱回填到 email 字段、以及识别身份时记录邮箱，不做严格校验。
+pub fn looks_like_email(s: &str) -> bool {
+  let s = s.trim();
+  if s.is_empty() || s.chars().any(char::is_whitespace) {
+    return false;
+  }
+  let Some((local, domain)) = s.split_once('@') else {
+    return false;
+  };
+  !local.is_empty()
+    && domain.contains('.')
+    && !domain.starts_with('.')
+    && !domain.ends_with('.')
+    && !domain.contains('@')
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountRecord {
@@ -958,6 +975,10 @@ pub struct AccountRecord {
   pub created_at_ms: u64,
   #[serde(default)]
   pub auto_alias: bool,
+  /// 登录邮箱（识别到时记录）。alias 被用户改成自定义名字后，
+  /// 列表用它做小字副标题保留对应关系。旧数据无此字段，serde default 兼容。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub email: Option<String>,
   #[serde(default)]
   pub proxy_url: Option<String>,
   #[serde(default)]
@@ -2040,6 +2061,19 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .or_else(|| item_obj.get("auto_alias"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+      let email = item_obj
+        .get("email")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| looks_like_email(s))
+        .or_else(|| {
+          // 旧数据邮箱只存在 alias 里：回填到 email，改名后不丢对应关系。
+          if looks_like_email(&alias) {
+            Some(alias.clone())
+          } else {
+            None
+          }
+        });
       let proxy_url = item_obj
         .get("proxyUrl")
         .or_else(|| item_obj.get("proxy_url"))
@@ -2170,6 +2204,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         alias,
         created_at_ms,
         auto_alias,
+        email,
         proxy_url,
         proxy_via_relay,
         proxy_pool_id,

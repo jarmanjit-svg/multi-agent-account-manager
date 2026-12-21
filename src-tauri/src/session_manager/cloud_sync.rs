@@ -660,6 +660,13 @@ impl SessionManager {
             existing.alias = incoming.alias.clone();
             existing.auto_alias = incoming.auto_alias;
           }
+          if incoming.email.is_some() {
+            existing.email = incoming.email.clone();
+          } else if existing.email.is_none()
+            && crate::storage::looks_like_email(&existing.alias)
+          {
+            existing.email = Some(existing.alias.clone());
+          }
           if incoming.created_at_ms > 0
             && (existing.created_at_ms == 0 || incoming.created_at_ms < existing.created_at_ms)
           {

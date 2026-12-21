@@ -2352,6 +2352,41 @@ body,
   color: var(--text-sub);
 }
 
+.rename-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.45));
+  border-radius: 999px;
+  background: transparent;
+  color: var(--accent, #2563eb);
+  font-size: 11px;
+  line-height: 1.4;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.rename-pill-btn svg {
+  width: 11px;
+  height: 11px;
+}
+
+.rename-pill-btn:hover {
+  background: rgba(37, 99, 235, 0.1);
+  border-color: var(--accent, #2563eb);
+}
+
+.account-email-sub {
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--text-sub);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .inline-rename-link {
   padding: 0;
   border: none;

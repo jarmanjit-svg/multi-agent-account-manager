@@ -1153,6 +1153,12 @@ impl SessionManager {
     }
     crate::providers::sync_custom_providers(&loaded.store.custom_providers);
     for acc in &mut loaded.store.accounts {
+      // 旧版本邮箱只存在 alias 里：启动时回填 email 字段（纯增量，不动 alias
+      // 与任何账号数据），之后改名也能保留邮箱对应关系。
+      if acc.email.is_none() && crate::storage::looks_like_email(&acc.alias) {
+        acc.email = Some(acc.alias.clone());
+        startup_store_dirty = true;
+      }
       if acc.provider_id.is_dot() && !acc.lightweight_chat {
         acc.lightweight_chat = true;
         startup_store_dirty = true;
