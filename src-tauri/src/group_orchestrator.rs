@@ -44,7 +44,7 @@ struct DispatchItem {
   task: String,
 }
 
-const MAX_DISPATCHES_PER_ROUND: usize = 6;
+const MAX_DISPATCHES_PER_ROUND: usize = 12;
 
 pub fn slot_label(index: usize) -> String {
   if index < 26 {
@@ -85,8 +85,16 @@ pub fn build_commander_system_instruction(
       .collect::<Vec<_>>()
       .join("\n");
 
+    let multi_example = if workers.len() >= 2 {
+      format!(
+        "\n@{first_slot} @{second}: 两人共同完成同一项任务时，可以在同一行同时点名多人",
+        second = workers[1].slot
+      )
+    } else {
+      String::new()
+    };
     return format!(
-      "请帮我先把下面这个需求拆解成可并行推进的分工任务，分别交给我身边的同事去完成：\n\n需求：{goal_trim}\n\n可协助的同事：\n{roster}\n\n请按以下要求整理分工：\n1. 这一步只需要你拆解任务并分配给他们，不要代替他们直接把全部成品写出来。\n2. 请直接用以下格式逐行写出每个人的具体任务与产出要求：\n{example_lines}\n3. 仅当用户只是纯打招呼（例如「你好」）而没有任何实际需求时，才直接简短回复。"
+      "请帮我先把下面这个需求拆解成可并行推进的分工任务，分别交给我身边的同事去完成：\n\n需求：{goal_trim}\n\n可协助的同事：\n{roster}\n\n请按以下要求整理分工：\n1. 这一步只需要你拆解任务并分配给他们，不要代替他们直接把全部成品写出来。\n2. 每条任务必须以 @点名 开头，逐行写出每个人的具体任务与产出要求；没有被 @ 到的同事不会收到任务，所以不要只写名字不加 @，也不要把分工写成散文段落。格式如下：\n{example_lines}{multi_example}\n3. 仅当用户只是纯打招呼（例如「你好」）而没有任何实际需求时，才直接简短回复。"
     );
   }
 
@@ -125,28 +133,60 @@ pub fn build_commander_system_instruction(
     .collect::<Vec<_>>()
     .join("\n");
 
+  let multi_example = if workers.len() >= 2 {
+    let second_tag = worker_tag(&workers[1]);
+    format!(
+      "\n@{first_tag} @{second_tag}: 两人共同完成同一项任务时，可以在同一行同时 @ 多位成员，他们会各自收到这条任务\n@全体成员: 需要所有成员都做同一件事时，用这一行广播给全员"
+    )
+  } else {
+    "\n@全体成员: 需要所有成员都做同一件事时，用这一行广播给全员".to_string()
+  };
+
   format!(
-    "请担任本次协作的任务统筹（第 {round}/{max_rounds} 轮），根据下方目标为团队成员拆解并分配并行子任务。\n\n用户目标：\n{goal_trim}\n\n可分配的协作者：\n{roster}\n\n执行规则：\n1. 这一步请重点做好拆解与分工，不要代替协作者直接把最终成品全部写完。\n2. 请按下面格式为每位被分配任务的协作者单独写一行指令（请原样保留 @ 后的完整成员标识，不要改用 A/B 等字母代号）：\n{example_lines}\n3. 仅当用户只是纯打招呼（例如「你好」）而没有任何实质任务时，才直接简短回复。"
+    "请担任本次协作的任务统筹（第 {round}/{max_rounds} 轮），根据下方目标为团队成员拆解并分配并行子任务。\n\n用户目标：\n{goal_trim}\n\n可分配的协作者：\n{roster}\n\n执行规则：\n1. 这一步请重点做好拆解与分工，不要代替协作者直接把最终成品全部写完。\n2. 每条任务必须以 @成员名 开头点名（请原样保留 @ 后的完整成员标识，不要改用 A/B 等字母代号）；没有被 @ 到的成员不会收到任务、不知道该回答，所以不要只写名字不加 @，也不要把分工写成散文段落。格式如下：\n{example_lines}{multi_example}\n3. 只要有实质任务，就必须至少 @ 一位成员派活。仅当用户只是纯打招呼（例如「你好」）而没有任何实质任务时，才直接简短回复。"
   )
 }
 
 pub fn build_worker_task_instruction(
   _commander_alias: &str,
+  target_label: &str,
   user_goal: &str,
   subtask: &str,
   is_hark: bool,
 ) -> String {
   let goal_clip: String = user_goal.trim().chars().take(1200).collect();
   let task_clip: String = subtask.trim().chars().take(3000).collect();
+  let label = target_label.trim().trim_start_matches('@');
   if is_hark {
     format!(
-      "整体需求：\n{goal_clip}\n\n请你重点完成下面这一部分任务：\n{task_clip}\n\n请直接输出完整、清晰的结果。"
+      "@{label}，这部分任务派给你了，请直接执行并回复。\n\n整体需求：\n{goal_clip}\n\n请你重点完成下面这一部分任务：\n{task_clip}\n\n请直接输出完整、清晰的结果。"
     )
   } else {
     format!(
-      "整体目标：\n{goal_clip}\n\n你负责的专项子任务：\n{task_clip}\n\n请专注完成你的子任务并给出清晰、完整的结果。"
+      "@{label}，指挥官已派活给你，请直接执行并回复。\n\n整体目标：\n{goal_clip}\n\n你负责的专项子任务：\n{task_clip}\n\n请专注完成你的子任务并给出清晰、完整的结果。"
     )
   }
+}
+
+/// 指挥官回复解析不出任何派活时的兜底：把用户原始目标广播给全部有效成员
+/// 并行执行，避免整场停住、没人回答、讨论不开始。
+pub fn build_fallback_broadcast_tasks(
+  workers: &[CommanderWorker],
+  user_goal: &str,
+) -> Vec<CommanderDispatch> {
+  let goal = user_goal.trim();
+  workers
+    .iter()
+    .map(|w| CommanderDispatch {
+      target_member: w.key.clone(),
+      target_slot: w.slot.clone(),
+      target_alias: w.alias.clone(),
+      target_display_tag: w.display_tag.clone(),
+      instruction: format!(
+        "@全体成员 共同任务：请从你自己的角度完整完成下面这个目标，给出清晰、完整的结果，后续还会互相讨论。\n\n{goal}"
+      ),
+    })
+    .collect()
 }
 
 pub fn build_commander_synthesis_instruction(
@@ -289,13 +329,14 @@ pub fn build_discussion_instruction(
   } else {
     truncate_discussion_transcript(discussion, 6000)
   };
+  let self_tag = self_label.trim().trim_start_matches('@');
   if is_hark {
     return format!(
-      "原始需求：\n{goal_clip}\n\n各位同事已经各自完成了一部分，初步结果如下：\n{joined}\n\n刚才的讨论记录：\n{transcript}\n\n现在请你谈谈看法（第 {discussion_round}/{total_discussion_rounds} 轮讨论）：指出其他人结果里的问题或遗漏、补充你认为缺失的内容、或者对有分歧的地方说明你支持哪种做法及理由。直接说你的观点即可，不要重复你已经提交过的内容，也不要重新分配任务。"
+      "@{self_tag}，现在轮到你发言了，请直接回复。\n\n原始需求：\n{goal_clip}\n\n各位同事已经各自完成了一部分，初步结果如下：\n{joined}\n\n刚才的讨论记录：\n{transcript}\n\n现在请你谈谈看法（第 {discussion_round}/{total_discussion_rounds} 轮讨论）：指出其他人结果里的问题或遗漏、补充你认为缺失的内容、或者对有分歧的地方说明你支持哪种做法及理由。直接说你的观点即可，不要重复你已经提交过的内容，也不要重新分配任务。"
     );
   }
   format!(
-    "你正在参加一个多成员协作群聊的自由讨论阶段（第 {discussion_round}/{total_discussion_rounds} 轮），你的名字是「{self_label}」。\n\n用户目标：\n{goal_clip}\n\n各成员的初步结果：\n{joined}\n\n此前的讨论发言：\n{transcript}\n\n请你自由发言：可以反驳或质疑其他成员的观点、补充遗漏、指出风险，也可以用 @成员名 追问某位成员。直接说观点和理由，不要重复你已提交的初步结果，不要重新拆解派活；没有新观点时简短说明你认同谁的方案即可。"
+    "@{self_tag}，现在轮到你发言了（自由讨论第 {discussion_round}/{total_discussion_rounds} 轮），请直接回复。\n\n你正在参加一个多成员协作群聊的自由讨论阶段，你的名字是「{self_label}」。\n\n用户目标：\n{goal_clip}\n\n各成员的初步结果：\n{joined}\n\n此前的讨论发言：\n{transcript}\n\n请你自由发言：可以反驳或质疑其他成员的观点、补充遗漏、指出风险，也可以用 @成员名 追问某位成员。直接说观点和理由，不要重复你已提交的初步结果，不要重新拆解派活；没有新观点时简短说明你认同谁的方案即可。"
   )
 }
 
@@ -372,13 +413,47 @@ fn match_worker<'a>(
     }
   }
 
-  // 2. Exact alias match
-  if let Some(found) = workers.iter().find(|w| {
-    w.key != *commander_key
-      && (w.alias.trim().eq_ignore_ascii_case(clean)
-        || w.alias.trim().eq_ignore_ascii_case(base_candidate))
-  }) {
-    return Some(found);
+  // 2. Exact alias match; "@名字（平台）" 时用括号里的平台消歧同名成员
+  let paren_hint = {
+    let t = clean.trim();
+    let hint = [('（', '）'), ('(', ')')].iter().find_map(|(open, close)| {
+      if t.ends_with(*close) {
+        t.rfind(*open).map(|pos| t[pos + open.len_utf8()..t.len() - close.len_utf8()].trim())
+      } else {
+        None
+      }
+    });
+    hint.filter(|h| !h.is_empty())
+  };
+  let alias_matches: Vec<&CommanderWorker> = workers
+    .iter()
+    .filter(|w| {
+      w.key != *commander_key
+        && (w.alias.trim().eq_ignore_ascii_case(clean)
+          || w.alias.trim().eq_ignore_ascii_case(base_candidate))
+    })
+    .collect();
+  if alias_matches.len() == 1 {
+    return Some(alias_matches[0]);
+  }
+  if alias_matches.len() > 1 {
+    if let Some(hint) = paren_hint {
+      let hint_base = hint.split('#').next().unwrap_or(hint).trim();
+      if let Some(found) = alias_matches.iter().find(|w| {
+        w.provider_short.trim().eq_ignore_ascii_case(hint_base)
+          || w
+            .display_tag
+            .trim()
+            .trim_start_matches('@')
+            .eq_ignore_ascii_case(clean)
+          || normalize_parens(w.display_tag.trim().trim_start_matches('@'))
+            .eq_ignore_ascii_case(&norm_clean)
+      }) {
+        return Some(found);
+      }
+    }
+    // 同名无法消歧时不乱派，交给兜底广播
+    return None;
   }
 
   // 3. Unique prefix match (e.g. Cue role name before "·" or partial unique prefix)
@@ -431,43 +506,329 @@ fn strip_list_prefix(line: &str) -> &str {
   s
 }
 
+
+/// 大小写不敏感（仅 ASCII）的安全前缀匹配，避免按字节切中文字符串 panic。
+fn starts_with_label(text: &str, label: &str) -> bool {
+  text
+    .get(..label.len())
+    .is_some_and(|head| head.eq_ignore_ascii_case(label))
+}
+
+enum MentionTarget<'a> {
+  All,
+  Workers(Vec<&'a CommanderWorker>),
+}
+
+/// 某位成员可被 @ 命中的全部写法（长者优先匹配，避免前缀截断）。
+fn worker_mention_labels(w: &CommanderWorker) -> Vec<String> {
+  let mut labels = Vec::new();
+  let tag = w.display_tag.trim().trim_start_matches('@');
+  if !tag.is_empty() {
+    labels.push(tag.to_string());
+    labels.push(normalize_parens(tag));
+    // 全角括号写法：@名字（平台）
+    labels.push(tag.replace('(', "（").replace(')', "）"));
+  }
+  let alias = w.alias.trim();
+  if !alias.is_empty() {
+    labels.push(alias.to_string());
+    let provider = w.provider_short.trim();
+    if !provider.is_empty() {
+      labels.push(format!("{alias}({provider})"));
+      labels.push(format!("{alias}（{provider}）"));
+    }
+  }
+  if !w.slot.trim().is_empty() {
+    labels.push(format!("协作者{}", w.slot.trim()));
+    labels.push(w.slot.trim().to_string());
+    let provider = w.provider_short.trim();
+    if !provider.is_empty() {
+      labels.push(format!("{}({provider})", w.slot.trim()));
+      labels.push(format!("{}（{provider}）", w.slot.trim()));
+    }
+  }
+  labels.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
+  labels.dedup();
+  labels
+}
+
+/// 解析一段纯 @ 点名文本（可同时 @ 多人），如 "@小明 @小红"、"@「小明」、@小红（Muse）"、
+/// "@全体成员"。整段必须全部由点名与分隔符构成，否则返回 None。
+fn parse_mention_segment<'a>(
+  segment: &str,
+  workers: &'a [CommanderWorker],
+  commander_key: &AccountKey,
+) -> Option<MentionTarget<'a>> {
+  let mut rest = segment.trim().trim_matches(['*', '_', '`']).trim();
+  let mut found: Vec<&CommanderWorker> = Vec::new();
+  let mut all = false;
+  while !rest.is_empty() {
+    // 跳过分隔符
+    let trimmed = rest
+      .trim_start_matches([' ', '\t', '、', '，', ',', '；', ';', '·', '/', '*', '_', '`'])
+      .trim_start();
+    rest = if let Some(after_he) = trimmed.strip_prefix('和') {
+      // "和" 只在后面紧跟 @ 时才当分隔符，避免吃掉名字里的字
+      if after_he.trim_start().starts_with('@') {
+        after_he.trim_start()
+      } else {
+        trimmed
+      }
+    } else {
+      trimmed
+    };
+    if rest.is_empty() {
+      break;
+    }
+    // 点名后的括号后缀（如 @小明（Muse）里未被标识匹配吃掉的部分）直接消费
+    if !found.is_empty() && (rest.starts_with('（') || rest.starts_with('(')) {
+      let close = if rest.starts_with('（') { '）' } else { ')' };
+      if let Some(end) = rest.find(close) {
+        rest = &rest[end + close.len_utf8()..];
+        continue;
+      }
+    }
+    let Some(after_at) = rest.strip_prefix('@') else {
+      // 无 @ 的 "协作者A" 写法
+      if rest.starts_with("协作者") {
+        if let Some(w) = match_worker(rest, workers, commander_key, false) {
+          if !found.iter().any(|f| f.key == w.key) {
+            found.push(w);
+          }
+          // 消费掉 "协作者X" token
+          let token_len = rest
+            .find(|c: char| c.is_whitespace() || "、，,；;".contains(c))
+            .unwrap_or(rest.len());
+          rest = &rest[token_len..];
+          continue;
+        }
+      }
+      return None;
+    };
+    let after_at = after_at.trim_start();
+    // @全体成员 / @全体 / @所有人 / @all
+    let mut consumed_all = false;
+    for kw in ["全体成员", "全体", "所有人"] {
+      if let Some(after) = after_at.strip_prefix(kw) {
+        all = true;
+        consumed_all = true;
+        rest = after;
+        break;
+      }
+    }
+    if consumed_all {
+      continue;
+    }
+    if starts_with_label(after_at, "all") {
+      let after = &after_at[3..];
+      if after.chars().next().is_none_or(|c| !c.is_ascii_alphanumeric()) {
+        all = true;
+        rest = after;
+        continue;
+      }
+    }
+    // @「名字」/ @『名字』
+    if let Some(inner) = after_at
+      .strip_prefix('「')
+      .and_then(|s| s.split_once('」'))
+      .or_else(|| after_at.strip_prefix('『').and_then(|s| s.split_once('』')))
+    {
+      let (name, after) = inner;
+      let w = match_worker(name.trim(), workers, commander_key, false)?;
+      if !found.iter().any(|f| f.key == w.key) {
+        found.push(w);
+      }
+      rest = after;
+      continue;
+    }
+    // 已知成员标识最长匹配（显示标签/别名/别名(平台)/槽位）
+    let mut best: Option<(&CommanderWorker, usize)> = None;
+    for w in workers.iter().filter(|w| w.key != *commander_key) {
+      for label in worker_mention_labels(w) {
+        if label.is_empty() || label.len() > after_at.len() {
+          continue;
+        }
+        if starts_with_label(after_at, &label) {
+          let better = best.is_none_or(|(_, len)| label.len() > len);
+          if better {
+            best = Some((w, label.len()));
+          }
+        }
+      }
+    }
+    if let Some((w, len)) = best {
+      if !found.iter().any(|f| f.key == w.key) {
+        found.push(w);
+      }
+      rest = &after_at[len..];
+      continue;
+    }
+    // 兜底：取到下一个分隔符为止的 token 再匹配
+    let token_end = after_at
+      .find(|c: char| c.is_whitespace() || "、，,；;".contains(c))
+      .unwrap_or(after_at.len());
+    let token = &after_at[..token_end];
+    let w = match_worker(token, workers, commander_key, false)?;
+    if !found.iter().any(|f| f.key == w.key) {
+      found.push(w);
+    }
+    rest = &after_at[token_end..];
+  }
+  if all {
+    return Some(MentionTarget::All);
+  }
+  if found.is_empty() {
+    None
+  } else {
+    Some(MentionTarget::Workers(found))
+  }
+}
+
+fn expand_mention_target<'a>(
+  target: MentionTarget<'a>,
+  workers: &'a [CommanderWorker],
+  commander_key: &AccountKey,
+) -> Vec<&'a CommanderWorker> {
+  match target {
+    MentionTarget::All => workers
+      .iter()
+      .filter(|w| w.key != *commander_key)
+      .collect(),
+    MentionTarget::Workers(list) => list,
+  }
+}
+
 fn parse_directive_line<'a>(
   raw_line: &str,
   workers: &'a [CommanderWorker],
   commander_key: &AccountKey,
-) -> Option<(&'a CommanderWorker, String)> {
+) -> Option<(Vec<&'a CommanderWorker>, String)> {
   let after_list = strip_list_prefix(raw_line);
   let s = after_list.trim_start_matches(['*', '_', '`']).trim_start();
   if !(s.starts_with('@') || s.starts_with("协作者")) {
     return None;
   }
 
-  let (colon_pos, colon_len) = match (s.find(':'), s.find('：')) {
-    (Some(a), Some(b)) => {
-      if a < b {
-        (a, 1)
-      } else {
-        (b, '：'.len_utf8())
+  // 格式一：@成员名 [ @成员名2 ...] [:：] 任务内容（冒号可有可无，
+  // 一条任务同时 @ 多人时拆给每个被 @ 的成员）
+  let colon = match (s.find(':'), s.find('：')) {
+    (Some(a), Some(b)) => Some(if a < b { (a, 1) } else { (b, '：'.len_utf8()) }),
+    (Some(a), None) => Some((a, 1)),
+    (None, Some(b)) => Some((b, '：'.len_utf8())),
+    (None, None) => None,
+  };
+  if let Some((colon_pos, colon_len)) = colon {
+    let before = s[..colon_pos].trim().trim_end_matches(['*', '_', '`']).trim();
+    if !before.is_empty()
+      && before.chars().count() <= 160
+      && !before.contains(['。', '！', '？'])
+    {
+      if let Some(target) = parse_mention_segment(before, workers, commander_key) {
+        let after = s[colon_pos + colon_len..]
+          .trim_start_matches(['*', '_', '`'])
+          .trim();
+        let list = expand_mention_target(target, workers, commander_key);
+        if !list.is_empty() {
+          return Some((list, after.to_string()));
+        }
       }
     }
-    (Some(a), None) => (a, 1),
-    (None, Some(b)) => (b, '：'.len_utf8()),
-    (None, None) => return None,
-  };
-
-  let before = s[..colon_pos].trim().trim_end_matches(['*', '_', '`']).trim();
-  if before.is_empty()
-    || before.chars().count() > 96
-    || before.contains(['。', '！', '？', '，', ','])
-  {
-    return None;
   }
 
-  let worker = match_worker(before, workers, commander_key, false)?;
-  let after = s[colon_pos + colon_len..]
-    .trim_start_matches(['*', '_', '`'])
+  // 格式二：无冒号 "@成员名 任务内容" / "@成员名 @成员名2 共同任务"
+  // 逐个消费行首的 @ 点名，剩余文本即任务。
+  let mut rest = s;
+  let mut mentioned: Vec<&CommanderWorker> = Vec::new();
+  let mut all = false;
+  loop {
+    let cur = rest
+      .trim_start_matches([' ', '\t', '、', '，', ',', '；', ';', '*', '_', '`'])
+      .trim_start();
+    if !cur.starts_with('@') && !cur.starts_with("协作者") {
+      rest = cur;
+      break;
+    }
+    // 试探消费一个点名：找到下一个 @ 或空白边界做候选段
+    let mut consumed = false;
+    // 先试 @「名字」整体
+    if let Some(after_at) = cur.strip_prefix('@') {
+      let after_at = after_at.trim_start();
+      for kw in ["全体成员", "全体", "所有人"] {
+        if let Some(after) = after_at.strip_prefix(kw) {
+          all = true;
+          rest = after;
+          consumed = true;
+          break;
+        }
+      }
+      if consumed {
+        continue;
+      }
+      if let Some((name, after)) = after_at
+        .strip_prefix('「')
+        .and_then(|x| x.split_once('」'))
+        .or_else(|| after_at.strip_prefix('『').and_then(|x| x.split_once('』')))
+      {
+        if let Some(w) = match_worker(name.trim(), workers, commander_key, false) {
+          if !mentioned.iter().any(|f| f.key == w.key) {
+            mentioned.push(w);
+          }
+          rest = after;
+          continue;
+        }
+        break;
+      }
+      // 已知标识最长匹配
+      let mut best: Option<(&CommanderWorker, usize)> = None;
+      for w in workers.iter().filter(|w| w.key != *commander_key) {
+        for label in worker_mention_labels(w) {
+          if !label.is_empty()
+            && starts_with_label(after_at, &label)
+            && best.is_none_or(|(_, len)| label.len() > len)
+          {
+            best = Some((w, label.len()));
+          }
+        }
+      }
+      if let Some((w, len)) = best {
+        if !mentioned.iter().any(|f| f.key == w.key) {
+          mentioned.push(w);
+        }
+        rest = &after_at[len..];
+        continue;
+      }
+      break;
+    }
+    // "协作者A 任务"
+    let token_end = cur
+      .find(|c: char| c.is_whitespace() || "、，,；;".contains(c))
+      .unwrap_or(cur.len());
+    if let Some(w) = match_worker(&cur[..token_end], workers, commander_key, false) {
+      if !mentioned.iter().any(|f| f.key == w.key) {
+        mentioned.push(w);
+      }
+      rest = &cur[token_end..];
+      continue;
+    }
+    break;
+  }
+  let body = rest
+    .trim()
+    .trim_start_matches([':', '：', '-', '—', '*', '_', '`'])
     .trim();
-  Some((worker, after.to_string()))
+  if body.chars().count() < 2 {
+    return None;
+  }
+  let list = if all {
+    expand_mention_target(MentionTarget::All, workers, commander_key)
+  } else {
+    mentioned
+  };
+  if list.is_empty() {
+    None
+  } else {
+    Some((list, body.to_string()))
+  }
 }
 
 fn extract_dispatch_fenced_block(reply: &str) -> Option<(&str, &str)> {
@@ -530,7 +891,18 @@ pub fn parse_commander_plan(
         if inst.is_empty() {
           continue;
         }
-        if let Some(w) = match_worker(&item.member, workers, commander_key, true) {
+        // member 可同时 @ 多人（"@小明 @小红"）或 "@全体成员"，逐个拆发
+        let targets: Vec<&CommanderWorker> =
+          if item.member.contains('@') || item.member.contains("全体") {
+            parse_mention_segment(item.member.trim(), workers, commander_key)
+              .map(|t| expand_mention_target(t, workers, commander_key))
+              .unwrap_or_default()
+          } else {
+            match_worker(&item.member, workers, commander_key, true)
+              .into_iter()
+              .collect()
+          };
+        for w in targets {
           if !seen_keys.contains(&w.key) {
             seen_keys.push(w.key.clone());
             tasks.push(CommanderDispatch {
@@ -538,12 +910,15 @@ pub fn parse_commander_plan(
               target_slot: w.slot.clone(),
               target_alias: w.alias.clone(),
               target_display_tag: w.display_tag.clone(),
-              instruction: inst,
+              instruction: inst.clone(),
             });
             if tasks.len() >= MAX_DISPATCHES_PER_ROUND {
               break;
             }
           }
+        }
+        if tasks.len() >= MAX_DISPATCHES_PER_ROUND {
+          break;
         }
       }
       if !tasks.is_empty() {
@@ -564,14 +939,15 @@ pub fn parse_commander_plan(
 
   // Strategy 2: Inline slot / collaborator / alias directives (including markdown & multi-line continuation)
   let mut summary_lines: Vec<String> = Vec::new();
-  let mut active_directive_open = false;
+  // 当前打开的派活行对应的任务下标（一条任务 @ 多人时续行要补给每个人）
+  let mut active_task_idxs: Vec<usize> = Vec::new();
   let mut in_code_fence = false;
 
   for line in trimmed.lines() {
     let l = line.trim();
     if l.starts_with("```") {
       in_code_fence = !in_code_fence;
-      active_directive_open = false;
+      active_task_idxs.clear();
       summary_lines.push(l.to_string());
       continue;
     }
@@ -580,36 +956,40 @@ pub fn parse_commander_plan(
       continue;
     }
     if l.is_empty() {
-      active_directive_open = false;
+      active_task_idxs.clear();
       continue;
     }
 
-    if let Some((w, body)) = parse_directive_line(l, workers, commander_key) {
-      active_directive_open = false;
-      if !seen_keys.contains(&w.key) && tasks.len() < MAX_DISPATCHES_PER_ROUND {
-        seen_keys.push(w.key.clone());
-        tasks.push(CommanderDispatch {
-          target_member: w.key.clone(),
-          target_slot: w.slot.clone(),
-          target_alias: w.alias.clone(),
-          target_display_tag: w.display_tag.clone(),
-          instruction: body,
-        });
-        active_directive_open = true;
-      }
-      continue;
-    }
-
-    if active_directive_open {
-      if let Some(last) = tasks.last_mut() {
-        if last.instruction.is_empty() {
-          last.instruction.push_str(l);
-        } else {
-          last.instruction.push('\n');
-          last.instruction.push_str(l);
+    if let Some((list, body)) = parse_directive_line(l, workers, commander_key) {
+      active_task_idxs.clear();
+      for w in list {
+        if !seen_keys.contains(&w.key) && tasks.len() < MAX_DISPATCHES_PER_ROUND {
+          seen_keys.push(w.key.clone());
+          tasks.push(CommanderDispatch {
+            target_member: w.key.clone(),
+            target_slot: w.slot.clone(),
+            target_alias: w.alias.clone(),
+            target_display_tag: w.display_tag.clone(),
+            instruction: body.clone(),
+          });
+          active_task_idxs.push(tasks.len() - 1);
         }
-        continue;
       }
+      continue;
+    }
+
+    if !active_task_idxs.is_empty() {
+      for idx in &active_task_idxs {
+        if let Some(task) = tasks.get_mut(*idx) {
+          if task.instruction.is_empty() {
+            task.instruction.push_str(l);
+          } else {
+            task.instruction.push('\n');
+            task.instruction.push_str(l);
+          }
+        }
+      }
+      continue;
     }
 
     summary_lines.push(l.to_string());
@@ -995,6 +1375,107 @@ mod tests {
     assert!(prompt.contains("方案一"));
     assert!(prompt.contains("【小明】我觉得方案一更稳"));
     assert!(prompt.contains("执行失败"));
+  }
+
+  #[test]
+  fn parse_multi_at_line_dispatches_to_every_mentioned_member() {
+    let cmd = mk(ProviderId::muse(), "1");
+    let w1 = mk(ProviderId::muse(), "2");
+    let w2 = mk(ProviderId::hark(), "3");
+    let w3 = mk(ProviderId::cue(), "4");
+    let workers = vec![
+      cw(w1.clone(), "A", "小明", "Muse", None),
+      cw(w2.clone(), "B", "小红", "Hark", None),
+      cw(w3.clone(), "C", "小刚", "Cue", None),
+    ];
+    // 一条任务同时 @ 多人
+    let reply = "分工如下：\n@小明 @小红: 共同调研竞品并给出结论\n@小刚：写汇总脚本";
+    let CommanderPlan::Dispatch { tasks, .. } = parse_commander_plan(reply, &workers, &cmd) else {
+      panic!("expected dispatch");
+    };
+    assert_eq!(tasks.len(), 3);
+    assert_eq!(tasks[0].target_member, w1);
+    assert_eq!(tasks[1].target_member, w2);
+    assert_eq!(tasks[0].instruction, "共同调研竞品并给出结论");
+    assert_eq!(tasks[1].instruction, "共同调研竞品并给出结论");
+    assert_eq!(tasks[2].target_member, w3);
+  }
+
+  #[test]
+  fn parse_bracket_and_provider_paren_and_no_colon_mentions() {
+    let cmd = mk(ProviderId::cue(), "1");
+    let w1 = mk(ProviderId::muse(), "2");
+    let w2 = mk(ProviderId::hark(), "3");
+    let w3 = mk(ProviderId::muse(), "4");
+    // w1/w3 同名，靠（平台）消歧；w2 用 @「名字」
+    let workers = vec![
+      cwd(w1.clone(), "A", "研究号", "Muse", "研究号(Muse)", None),
+      cw(w2.clone(), "B", "小红", "Hark", None),
+      cwd(w3.clone(), "C", "研究号", "Cue", "研究号(Cue)", None),
+    ];
+    let reply = "@「小红」: 整理数据\n@研究号（Muse）负责写分析报告\n@研究号(Cue)：做图表";
+    let CommanderPlan::Dispatch { tasks, .. } = parse_commander_plan(reply, &workers, &cmd) else {
+      panic!("expected dispatch");
+    };
+    assert_eq!(tasks.len(), 3);
+    assert_eq!(tasks[0].target_member, w2);
+    assert_eq!(tasks[0].instruction, "整理数据");
+    assert_eq!(tasks[1].target_member, w1);
+    assert_eq!(tasks[1].instruction, "负责写分析报告");
+    assert_eq!(tasks[2].target_member, w3);
+    assert_eq!(tasks[2].instruction, "做图表");
+  }
+
+  #[test]
+  fn parse_at_all_and_json_multi_member() {
+    let cmd = mk(ProviderId::muse(), "1");
+    let w1 = mk(ProviderId::muse(), "2");
+    let w2 = mk(ProviderId::hark(), "3");
+    let workers = vec![
+      cw(w1.clone(), "A", "小明", "Muse", None),
+      cw(w2.clone(), "B", "小红", "Hark", None),
+    ];
+    let reply = "@全体成员: 各自给出一个方案";
+    let CommanderPlan::Dispatch { tasks, .. } = parse_commander_plan(reply, &workers, &cmd) else {
+      panic!("expected dispatch");
+    };
+    assert_eq!(tasks.len(), 2);
+
+    let reply = "```dispatch\n{\"tasks\":[{\"member\":\"@小明 @小红\",\"task\":\"共同完成\"}]}\n```";
+    let CommanderPlan::Dispatch { tasks, .. } = parse_commander_plan(reply, &workers, &cmd) else {
+      panic!("expected json dispatch");
+    };
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks[0].instruction, "共同完成");
+    assert_eq!(tasks[1].instruction, "共同完成");
+  }
+
+  #[test]
+  fn worker_and_discussion_instructions_start_with_at_mention() {
+    let inst = build_worker_task_instruction("指挥官", "小明", "目标", "子任务", false);
+    assert!(inst.starts_with("@小明，指挥官已派活给你，请直接执行并回复。"));
+    let results = vec![("A".to_string(), "小明".to_string(), Ok("产出".to_string()))];
+    let disc = build_discussion_instruction("目标", "小红", &results, &[], 1, 2, false);
+    assert!(disc.starts_with("@小红，现在轮到你发言了"));
+  }
+
+  #[test]
+  fn fallback_broadcast_covers_all_workers() {
+    let w1 = mk(ProviderId::muse(), "2");
+    let w2 = mk(ProviderId::hark(), "3");
+    let workers = vec![
+      cw(w1.clone(), "A", "小明", "Muse", None),
+      cw(w2.clone(), "B", "小红", "Hark", None),
+    ];
+    let tasks = build_fallback_broadcast_tasks(&workers, "做一份计划");
+    assert_eq!(tasks.len(), 2);
+    assert!(tasks.iter().all(|t| t.instruction.contains("@全体成员")));
+    assert!(tasks.iter().all(|t| t.instruction.contains("做一份计划")));
+    // 指挥官提示词明确要求 @ 点名且可同时 @ 多人
+    let prompt = build_commander_system_instruction(1, 2, "做一份计划", &workers, false);
+    assert!(prompt.contains("@小明 @小红:"));
+    assert!(prompt.contains("@全体成员:"));
+    assert!(prompt.contains("没有被 @ 到的成员不会收到任务"));
   }
 
   #[test]

@@ -3581,9 +3581,56 @@ impl SessionManager {
       if self.group_stop_version(&group_id) != stop_ver {
         break;
       }
-      let tasks = match pending_plan {
+      let mut tasks = match pending_plan {
         crate::group_orchestrator::CommanderPlan::Dispatch { tasks, .. } => tasks,
         crate::group_orchestrator::CommanderPlan::FinalAnswer(_) => Vec::new(),
+      };
+      // 兜底：首轮指挥官回复解析不出任何 @派活时不许整场停住——
+      // 自动 @全体成员 广播原始目标并行执行，随后照常讨论+汇总。
+      // 纯打招呼除外（指挥官直接回复即可）。
+      let goal_trim = raw_user_content.trim();
+      let is_greeting = goal_trim.chars().count() <= 8
+        && ["你好", "您好", "在吗", "早上好", "晚上好", "hi", "hello", "hey"]
+          .iter()
+          .any(|g| goal_trim.eq_ignore_ascii_case(g) || goal_trim.starts_with(g));
+      let mut fallback_broadcast = false;
+      if tasks.is_empty() && round == 1 && !workers.is_empty() && !is_greeting {
+        tasks = crate::group_orchestrator::build_fallback_broadcast_tasks(
+          &workers,
+          &raw_user_content,
+        );
+        fallback_broadcast = true;
+      }
+      let dispatch_notice: Option<String> = if tasks.is_empty() {
+        if round == 1 && workers.is_empty() && !is_greeting {
+          Some(
+            "⚠️ 群里没有可派活的有效成员（成员不足或未登录），指挥官无法派活，自由讨论也无法开始。请先确认成员已登录后再发一次。"
+              .to_string(),
+          )
+        } else {
+          None
+        }
+      } else {
+        let mentions = tasks
+          .iter()
+          .map(|t| {
+            let label = t.target_display_tag.trim().trim_start_matches('@');
+            let label = if label.is_empty() {
+              t.target_alias.trim()
+            } else {
+              label
+            };
+            format!("@{label}")
+          })
+          .collect::<Vec<_>>()
+          .join(" ");
+        Some(if fallback_broadcast {
+          format!(
+            "⚠️ 指挥官回复里没解析出明确的 @派活，已自动兜底广播：@全体成员 {mentions}，请被 @ 的成员直接执行并回复，随后进入自由讨论。"
+          )
+        } else {
+          format!("📣 指挥官已派活：{mentions}，请被 @ 的成员直接执行并回复。")
+        })
       };
 
       let worker_jobs = {
@@ -3618,17 +3665,79 @@ impl SessionManager {
         if already_dispatched {
           None
         } else {
+        let previous_len = messages.len();
+        let ts = now_ms();
+        // 群聊界面可见的派发提示：明确 @ 到每个该回答的成员（断点恢复不重复发）
+        let notice_exists = dispatch_notice.as_ref().is_some_and(|notice| {
+          messages.iter().any(|m| {
+            m.hop_depth == round
+              && m.task.is_none()
+              && m.content == *notice
+          })
+        });
+        if let Some(notice) = dispatch_notice.as_ref().filter(|_| !notice_exists) {
+          locked.store.group_chats[g_idx].messages.push(GroupChatMessage {
+            id: Uuid::new_v4().hyphenated().to_string(),
+            role: "assistant".to_string(),
+            sender: Some(actual_cmd_key.clone()),
+            sender_name: commander_alias.clone(),
+            content: notice.clone(),
+            created_at_ms: ts,
+            status: GroupReplyStatus::Done,
+            targets: Vec::new(),
+            error: None,
+            stage_label: Some(format!("指挥派单 · R{round}")),
+            hop_depth: round,
+            auto_routed_channel: None,
+            media: Vec::new(),
+            pending_approval: None,
+            remote_id: None,
+            note_actions: Vec::new(),
+            reply_to_id: None,
+            task: None,
+          });
+          if locked.persist_metadata().is_err() {
+            locked.store.group_chats[g_idx].messages.truncate(previous_len);
+            return;
+          }
+          self.mark_store_dirty();
+          let snap = Self::snapshot_from_locked(&locked);
+          // 先把提示推到界面，再继续建成员任务
+          drop(locked);
+          self.emit_snapshot(&app, &snap);
+          locked = self.inner.lock().await;
+          let Some(new_idx) = locked
+            .store
+            .group_chats
+            .iter()
+            .position(|g| g.id == group_id)
+          else {
+            return;
+          };
+          if new_idx != g_idx {
+            return;
+          }
+        }
         if tasks.is_empty() {
           break;
         }
-        let previous_len = messages.len();
-        let ts = now_ms();
         let stage_label = format!("指挥派单 · R{round}");
         let mut created = Vec::with_capacity(tasks.len());
         for (offset, task) in tasks.into_iter().enumerate() {
           let w_msg_id = Uuid::new_v4().hyphenated().to_string();
+          let target_label = if task.target_member.provider_id.is_hark() {
+            format!("协作者{}", task.target_slot)
+          } else {
+            let tag = task.target_display_tag.trim().trim_start_matches('@');
+            if tag.is_empty() {
+              task.target_alias.clone()
+            } else {
+              tag.to_string()
+            }
+          };
           let inst = crate::group_orchestrator::build_worker_task_instruction(
             &commander_alias,
+            &target_label,
             &raw_user_content,
             &task.instruction,
             task.target_member.provider_id.is_hark(),
@@ -3853,6 +3962,78 @@ impl SessionManager {
                 }
               }
             }
+          }
+        } else {
+          // 讨论没开始要如实提示原因（成员不足/执行全失败），不能静默跳过
+          let notice_snap = {
+            let mut locked = self.inner.lock().await;
+            let Some(g_idx) = locked
+              .store
+              .group_chats
+              .iter()
+              .position(|g| g.id == group_id)
+            else {
+              return;
+            };
+            let group = &locked.store.group_chats[g_idx];
+            let notice_label = format!("讨论提示 · R{round}");
+            let should_notice = group.discussion_rounds.min(3) > 0
+              && !group.messages.iter().any(|m| {
+                m.hop_depth == round
+                  && (m.stage_label.as_deref() == Some(notice_label.as_str())
+                    || m.task.as_ref().is_some_and(|t| {
+                      t.kind == GroupTaskKind::CommanderDiscussion
+                        && t.user_msg_id == user_msg_id
+                    }))
+              })
+              && Self::commander_worker_results(group, &user_msg_id, round)
+                .is_ok_and(|outcomes| outcomes.iter().filter(|(_, _, r)| r.is_ok()).count() < 2);
+            if !should_notice {
+              None
+            } else {
+              let ok_count = Self::commander_worker_results(
+                &locked.store.group_chats[g_idx],
+                &user_msg_id,
+                round,
+              )
+              .map(|o| o.iter().filter(|(_, _, r)| r.is_ok()).count())
+              .unwrap_or(0);
+              let content = if ok_count == 0 {
+                "⚠️ 本轮成员执行全部失败，自由讨论无法开始，将直接进入指挥官汇总说明情况。".to_string()
+              } else {
+                "⚠️ 本轮只有 1 位成员执行成功，人数不足，自由讨论无法开始，将直接进入指挥官汇总。".to_string()
+              };
+              locked.store.group_chats[g_idx].messages.push(GroupChatMessage {
+                id: Uuid::new_v4().hyphenated().to_string(),
+                role: "assistant".to_string(),
+                sender: Some(actual_cmd_key.clone()),
+                sender_name: commander_alias.clone(),
+                content,
+                created_at_ms: now_ms(),
+                status: GroupReplyStatus::Done,
+                targets: Vec::new(),
+                error: None,
+                stage_label: Some(notice_label),
+                hop_depth: round,
+                auto_routed_channel: None,
+                media: Vec::new(),
+                pending_approval: None,
+                remote_id: None,
+                note_actions: Vec::new(),
+                reply_to_id: None,
+                task: None,
+              });
+              if locked.persist_metadata().is_err() {
+                locked.store.group_chats[g_idx].messages.pop();
+                None
+              } else {
+                self.mark_store_dirty();
+                Some(Self::snapshot_from_locked(&locked))
+              }
+            }
+          };
+          if let Some(snap) = notice_snap {
+            self.emit_snapshot(&app, &snap);
           }
         }
       }
