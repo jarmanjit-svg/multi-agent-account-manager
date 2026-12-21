@@ -14955,7 +14955,7 @@ function formatComposerHintText(
     return t("仅向 {0} 发送{1}", parts.join("、"), modeSuffix);
   }
   if (workflowMode === "commander") {
-    return t("指挥官模式：默认由指挥官拆解任务并并行派发给其他成员执行，完成后自动汇总验收（最多 {0} 轮）；可用 @ 手动直达指定成员", maxRelayHops);
+    return t("指挥官模式：指挥官拆解派活，成员各自执行后进入自由讨论（轮数可在工具栏「讨论」处设置，0 为关闭），最后指挥官结合讨论共识与分歧汇总验收（最多 {0} 轮）；可用 @ 手动直达指定成员", maxRelayHops);
   }
   if (workflowMode === "review") {
     return t("评审流模式：按成员顺序串行执行（初稿 → 交叉评审 → 综合定稿）；按顺序点选上方成员或在正文按顺序 @ 可自定义先后顺序");
@@ -15490,6 +15490,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
 
   const workflowMode: GroupWorkflowMode = activeGroup.workflowMode ?? "parallel";
   const maxRelayHops = activeGroup.maxRelayHops ?? 2;
+  const discussionRounds = Math.min(3, activeGroup.discussionRounds ?? 2);
   const allowRelayReturn = activeGroup.allowRelayReturn !== false;
   const relayTemplates = activeGroup.relayTemplates ?? [];
   const selectedTplId = groupSelectedTemplateIds[activeGroup.id] ?? "";
@@ -15846,6 +15847,14 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                   : ""
               }
               ${
+                workflowMode === "commander"
+                  ? `<div class="workflow-hops-group compact" title="${tHtml("成员初步结果出来后自由讨论的轮数，0 为关闭")}">
+                      <span class="workflow-label">${tHtml("讨论")}</span>
+                      ${[0, 1, 2, 3].map((n) => `<button class="workflow-hop-btn ${discussionRounds === n ? "active" : ""}" data-discussion-rounds="${n}" type="button">${n === 0 ? tHtml("关") : tHtml("{0}轮", n)}</button>`).join("")}
+                    </div>`
+                  : ""
+              }
+              ${
                 workflowMode === "a2a_relay"
                   ? `<button class="wx-toolbar-chip ${allowRelayReturn ? "active" : ""}" data-toggle-relay-return="1" type="button" title="${tHtml("允许下游 @ 前序成员退回修改")}">${tHtml("允许退回")}</button>`
                   : ""
@@ -15902,6 +15911,12 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               <button class="workflow-hop-btn ${maxRelayHops === 5 ? "active" : ""}" data-relay-hops="5" type="button">${workflowMode === "commander" ? tHtml("5轮") : tHtml("5跳")}</button>
               <button class="workflow-hop-btn ${maxRelayHops === 8 ? "active" : ""}" data-relay-hops="8" type="button">${workflowMode === "commander" ? tHtml("8轮") : tHtml("8跳")}</button>
               <input id="group-max-hops-input" class="group-hops-input" type="number" min="1" max="15" value="${maxRelayHops}" aria-label="${tHtml("接力上限")}" />
+            </div>
+          ` : ""}
+          ${workflowMode === "commander" ? `
+            <div class="workflow-hops-group">
+              <span class="workflow-label">${tHtml("自由讨论")}</span>
+              ${[0, 1, 2, 3].map((n) => `<button class="workflow-hop-btn ${discussionRounds === n ? "active" : ""}" data-discussion-rounds="${n}" type="button">${n === 0 ? tHtml("关") : tHtml("{0}轮", n)}</button>`).join("")}
             </div>
           ` : ""}
           ${
@@ -15976,6 +15991,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           <div id="group-slash-menu" class="group-mention-menu slash-menu" hidden></div>
           <input id="group-file-input" type="file" multiple hidden />
           <div class="group-input-row">
+            <button id="group-mention-all-btn" class="btn direct-attach-btn group-mention-all-btn" type="button" title="${tHtml("插入 @全体成员，向全部有效成员转发")}">@全体</button>
             <button id="group-attach-btn" class="btn direct-attach-btn" type="button" title="${tHtml(isMobilePlatform(state.platform) ? "附加图片或文件（单次最多 6 个，单文件 ≤ 50MB）" : "附加图片或文件（≤ 50MB 直接上传，> 50MB 自动按本地路径引用；最多 6 个）")}" ${groupSending ? "disabled" : ""}>+</button>
             <button id="group-template-btn" class="btn direct-attach-btn" type="button" title="${tHtml("Prompt 快捷指令模板（输入 / 呼出）")}">${ICON_TEMPLATE}</button>
             <button id="group-note-btn" class="btn direct-attach-btn" type="button" title="${tHtml("从笔记本引用内容")}">${ICON_NOTEBOOK_SM}</button>
@@ -18920,6 +18936,25 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+
+  document.querySelectorAll<HTMLButtonElement>("[data-discussion-rounds]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "none" || !state.activeGroupId) return;
+      const rounds = Number(btn.dataset.discussionRounds ?? "2");
+      const activeGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
+      if (!activeGroup || !Number.isFinite(rounds) || (activeGroup.discussionRounds ?? 2) === rounds) {
+        return;
+      }
+      await callCommand("update_group_workflow", {
+        groupId: activeGroup.id,
+        workflowMode: activeGroup.workflowMode ?? "commander",
+        maxRelayHops: activeGroup.maxRelayHops ?? 2,
+        commander: activeGroup.commander ?? null,
+        discussionRounds: rounds,
+      });
+    });
+  });
+
   document.querySelector<HTMLInputElement>("#group-max-hops-input")?.addEventListener("change", async (ev) => {
     if (modal.kind !== "none" || !state.activeGroupId) return;
     const activeGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
@@ -19198,6 +19233,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       rerenderPreservingScroll();
     }
   };
+
+
+  document.querySelector("#group-mention-all-btn")?.addEventListener("click", () => {
+    const input = document.querySelector<HTMLTextAreaElement>("#group-chat-input");
+    if (!input) return;
+    const insert = getLanguage() === "en" ? "@all " : "@全体成员 ";
+    const start = input.selectionStart ?? input.value.length;
+    const end = input.selectionEnd ?? input.value.length;
+    input.value = input.value.slice(0, start) + insert + input.value.slice(end);
+    const cursor = start + insert.length;
+    input.focus();
+    input.setSelectionRange(cursor, cursor);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
 
   document.querySelector("#group-attach-btn")?.addEventListener("click", () => {
     const gid = state.activeGroupId;
@@ -27393,6 +27442,7 @@ async function bootstrap(): Promise<void> {
         prevGroup.members.length === nextGroup.members.length &&
         (prevGroup.workflowMode ?? "parallel") === (nextGroup.workflowMode ?? "parallel") &&
         (prevGroup.maxRelayHops ?? 2) === (nextGroup.maxRelayHops ?? 2) &&
+        (prevGroup.discussionRounds ?? 2) === (nextGroup.discussionRounds ?? 2) &&
         (prevGroup.crossMemberContext !== false) === (nextGroup.crossMemberContext !== false);
       const msgContainer = nextGroup
         ? document.querySelector<HTMLElement>(

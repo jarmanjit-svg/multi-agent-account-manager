@@ -20,6 +20,10 @@ fn default_relay_hops() -> u8 {
   2
 }
 
+fn default_discussion_rounds() -> u8 {
+  2
+}
+
 fn default_relay_max_revisits() -> u8 {
   3
 }
@@ -1438,6 +1442,7 @@ pub enum GroupTaskKind {
   A2aRelay,
   CommanderPlan,
   CommanderWorker,
+  CommanderDiscussion,
   CommanderSummary,
 }
 
@@ -1553,6 +1558,9 @@ pub struct GroupChatRecord {
   pub workflow_mode: GroupWorkflowMode,
   #[serde(default = "default_relay_hops")]
   pub max_relay_hops: u8,
+  /// 指挥官模式自由讨论轮数：0=关闭，1~3 轮。旧数据无此字段时默认 2。
+  #[serde(default = "default_discussion_rounds")]
+  pub discussion_rounds: u8,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub commander: Option<AccountKey>,
   #[serde(default)]
@@ -3296,6 +3304,12 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .and_then(|v| v.as_u64())
         .map(|n| n.clamp(1, MAX_GROUP_RELAY_HOPS as u64) as u8)
         .unwrap_or_else(default_relay_hops);
+      let discussion_rounds = item_obj
+        .get("discussionRounds")
+        .or_else(|| item_obj.get("discussion_rounds"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n.min(3) as u8)
+        .unwrap_or_else(default_discussion_rounds);
       let commander = item_obj
         .get("commander")
         .filter(|v| !v.is_null())
@@ -3409,6 +3423,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         member_roles,
         workflow_mode,
         max_relay_hops,
+        discussion_rounds,
         commander,
         thread_bindings,
         cross_member_context,

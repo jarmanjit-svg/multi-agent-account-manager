@@ -523,6 +523,7 @@ impl SessionManager {
         member_roles: Vec::new(),
         workflow_mode: GroupWorkflowMode::Parallel,
         max_relay_hops: 2,
+        discussion_rounds: 2,
         commander: None,
         thread_bindings: Vec::new(),
         cross_member_context: true,
@@ -1258,6 +1259,7 @@ impl SessionManager {
     cross_member_context: Option<bool>,
     allow_relay_return: Option<bool>,
     max_revisits_per_member: Option<u8>,
+    discussion_rounds: Option<u8>,
   ) -> Result<ManagerSnapshot, String> {
     let clamped_hops = max_relay_hops.clamp(1, MAX_GROUP_RELAY_HOPS);
     let mut locked = self.inner.lock().await;
@@ -1273,6 +1275,7 @@ impl SessionManager {
     let prev_cross = locked.store.group_chats[idx].cross_member_context;
     let prev_allow_return = locked.store.group_chats[idx].allow_relay_return;
     let prev_revisits = locked.store.group_chats[idx].max_revisits_per_member;
+    let prev_discussion = locked.store.group_chats[idx].discussion_rounds;
 
     let next_commander = if let Some(raw_cmd) = commander {
       Self::normalize_group_member_key(&raw_cmd)
@@ -1300,6 +1303,9 @@ impl SessionManager {
     if let Some(revisits) = max_revisits_per_member {
       locked.store.group_chats[idx].max_revisits_per_member = revisits.clamp(1, 10);
     }
+    if let Some(rounds) = discussion_rounds {
+      locked.store.group_chats[idx].discussion_rounds = rounds.min(3);
+    }
 
     if let Err(err) = locked.persist_metadata() {
       locked.store.group_chats[idx].workflow_mode = prev_mode;
@@ -1308,6 +1314,7 @@ impl SessionManager {
       locked.store.group_chats[idx].cross_member_context = prev_cross;
       locked.store.group_chats[idx].allow_relay_return = prev_allow_return;
       locked.store.group_chats[idx].max_revisits_per_member = prev_revisits;
+      locked.store.group_chats[idx].discussion_rounds = prev_discussion;
       return Err(err);
     }
     self.mark_store_dirty();
@@ -2460,6 +2467,34 @@ impl SessionManager {
     Ok(results)
   }
 
+  /// 收集某一轮指挥官流程里已完成的自由讨论发言（发言人名, 内容），供汇总引用。
+  pub(super) fn commander_discussion_entries(
+    group: &GroupChatRecord,
+    user_msg_id: &str,
+    round: u8,
+  ) -> Vec<(String, String)> {
+    group
+      .messages
+      .iter()
+      .filter(|message| {
+        message.hop_depth == round
+          && message.status == GroupReplyStatus::Done
+          && message.task.as_ref().is_some_and(|task| {
+            task.kind == GroupTaskKind::CommanderDiscussion && task.user_msg_id == user_msg_id
+          })
+      })
+      .filter_map(|message| {
+        let text = Self::completed_group_reply_text(group, message)?;
+        let text = text.trim().to_string();
+        if text.is_empty() {
+          None
+        } else {
+          Some((message.sender_name.clone(), text))
+        }
+      })
+      .collect()
+  }
+
   pub(super) async fn continue_group_commander(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -2839,8 +2874,9 @@ impl SessionManager {
             return Err("该轮已在重新汇总".to_string());
           }
           let results = Self::commander_worker_results(group, &task.user_msg_id, hop_depth)?;
+          let discussion = Self::commander_discussion_entries(group, &task.user_msg_id, hop_depth);
           task.instruction = Some(crate::group_orchestrator::build_commander_synthesis_instruction(
-            hop_depth, hop_depth, &task.prompt, &results, member_key.provider_id.is_hark(),
+            hop_depth, hop_depth, &task.prompt, &results, &discussion, member_key.provider_id.is_hark(),
           ));
           task.await_dispatch = false;
           task.commander_round_limit = Some(hop_depth);

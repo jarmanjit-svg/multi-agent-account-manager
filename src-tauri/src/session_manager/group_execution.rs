@@ -3693,6 +3693,170 @@ impl SessionManager {
         futures_util::future::join_all(worker_futs).await;
       }
 
+
+      // 自由讨论阶段：成员初步结果出来后、指挥官汇总前，系统按轮次驱动成员
+      // 轮流发言，每人能看到其他成员的初步结果与此前讨论。轮数由群设置
+      // discussion_rounds 控制（0=关闭）。已存在本轮讨论发言时跳过（断点恢复）。
+      {
+        let discussion_plan = {
+          let locked = self.inner.lock().await;
+          locked
+            .store
+            .group_chats
+            .iter()
+            .find(|g| g.id == group_id)
+            .and_then(|group| {
+              let rounds = group.discussion_rounds.min(3);
+              if rounds == 0 {
+                return None;
+              }
+              let already = group.messages.iter().any(|message| {
+                message.hop_depth == round
+                  && message.task.as_ref().is_some_and(|task| {
+                    task.kind == GroupTaskKind::CommanderDiscussion
+                      && task.user_msg_id == user_msg_id
+                  })
+              });
+              if already {
+                return None;
+              }
+              let outcomes = Self::commander_worker_results(group, &user_msg_id, round).ok()?;
+              // 参与者 = 本轮被派活且初步结果成功的成员（按派活顺序）
+              let mut participants: Vec<crate::group_orchestrator::CommanderWorker> = Vec::new();
+              for message in &group.messages {
+                let is_worker = message.hop_depth == round
+                  && message.status == GroupReplyStatus::Done
+                  && message.task.as_ref().is_some_and(|task| {
+                    task.kind == GroupTaskKind::CommanderWorker && task.user_msg_id == user_msg_id
+                  });
+                if !is_worker {
+                  continue;
+                }
+                if let Some(sender) = &message.sender {
+                  if let Some(w) = workers.iter().find(|w| &w.key == sender) {
+                    if !participants.iter().any(|p| p.key == w.key) {
+                      participants.push(w.clone());
+                    }
+                  }
+                }
+              }
+              if participants.len() < 2 {
+                return None;
+              }
+              Some((rounds, outcomes, participants))
+            })
+        };
+        if let Some((discussion_rounds, worker_outcomes, participants)) = discussion_plan {
+          let mut transcript: Vec<(String, String)> = Vec::new();
+          'discussion: for d_round in 1..=discussion_rounds {
+            for participant in &participants {
+              if self.group_stop_version(&group_id) != stop_ver {
+                break 'discussion;
+              }
+              let is_hark = participant.key.provider_id.is_hark();
+              let self_label = if is_hark {
+                format!("协作者{}", participant.slot)
+              } else {
+                participant.alias.clone()
+              };
+              // Hark 成员看到的讨论记录用协作者代号，避免邮箱/群聊黑话
+              let visible_transcript: Vec<(String, String)> = if is_hark {
+                transcript
+                  .iter()
+                  .map(|(speaker, content)| {
+                    let label = participants
+                      .iter()
+                      .find(|w| &w.alias == speaker)
+                      .map(|w| format!("协作者{}", w.slot))
+                      .unwrap_or_else(|| speaker.clone());
+                    (label, content.clone())
+                  })
+                  .collect()
+              } else {
+                transcript.clone()
+              };
+              let instruction = crate::group_orchestrator::build_discussion_instruction(
+                &raw_user_content,
+                &self_label,
+                &worker_outcomes,
+                &visible_transcript,
+                d_round,
+                discussion_rounds,
+                is_hark,
+              );
+              let d_msg_id = Uuid::new_v4().hyphenated().to_string();
+              let created = {
+                let mut locked = self.inner.lock().await;
+                let Some(g_idx) = locked
+                  .store
+                  .group_chats
+                  .iter()
+                  .position(|g| g.id == group_id)
+                else {
+                  break 'discussion;
+                };
+                let mut reply_task = GroupReplyTask::new(
+                  &user_msg_id,
+                  &raw_user_content,
+                  GroupTaskKind::CommanderDiscussion,
+                );
+                reply_task.instruction = Some(instruction.clone());
+                reply_task.worker_label =
+                  Some((participant.slot.clone(), participant.display_tag.clone()));
+                locked.store.group_chats[g_idx].messages.push(GroupChatMessage {
+                  id: d_msg_id.clone(),
+                  role: "assistant".to_string(),
+                  sender: Some(participant.key.clone()),
+                  sender_name: participant.alias.clone(),
+                  content: String::new(),
+                  created_at_ms: now_ms(),
+                  status: GroupReplyStatus::Queued,
+                  targets: Vec::new(),
+                  error: None,
+                  stage_label: Some(format!("自由讨论 · R{round}-{d_round}")),
+                  hop_depth: round,
+                  auto_routed_channel: None,
+                  media: Vec::new(),
+                  pending_approval: None,
+                  remote_id: None,
+                  note_actions: Vec::new(),
+                  reply_to_id: None,
+                  task: Some(Box::new(reply_task)),
+                });
+                if locked.persist_metadata().is_err() {
+                  locked.store.group_chats[g_idx].messages.pop();
+                  break 'discussion;
+                }
+                Self::snapshot_from_locked(&locked)
+              };
+              self.emit_snapshot(&app, &created);
+              // 成员未登录/发送失败时跳过该成员，讨论继续，不整场卡死
+              if let Some((_, reply)) = self
+                .run_group_member_turn_with_failover(
+                  &app,
+                  &group_id,
+                  &participant.key,
+                  &d_msg_id,
+                  &user_msg_id,
+                  &raw_user_content,
+                  Some(&instruction),
+                  None,
+                  None,
+                  round,
+                  None,
+                )
+                .await
+              {
+                let reply = reply.trim().to_string();
+                if !reply.is_empty() {
+                  transcript.push((participant.alias.clone(), reply));
+                }
+              }
+            }
+          }
+        }
+      }
+
       let (synth_msg_id, synth_inst) = {
         let mut locked = self.inner.lock().await;
         if self.group_stop_version(&group_id) != stop_ver {
@@ -3711,8 +3875,11 @@ impl SessionManager {
         else {
           return;
         };
+        let discussion_entries =
+          Self::commander_discussion_entries(group, &user_msg_id, round);
         let synth_inst = crate::group_orchestrator::build_commander_synthesis_instruction(
-          round, max_rounds, &raw_user_content, &worker_outcomes, actual_cmd_key.provider_id.is_hark(),
+          round, max_rounds, &raw_user_content, &worker_outcomes, &discussion_entries,
+          actual_cmd_key.provider_id.is_hark(),
         );
         let sid = Uuid::new_v4().hyphenated().to_string();
         let stage_label = format!("指挥汇总 · R{round}");

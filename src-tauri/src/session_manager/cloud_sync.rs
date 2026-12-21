@@ -997,6 +997,7 @@ impl SessionManager {
           {
             existing.workflow_mode = grp.workflow_mode;
             existing.max_relay_hops = grp.max_relay_hops;
+            existing.discussion_rounds = grp.discussion_rounds;
           }
           existing.cross_member_context = grp.cross_member_context;
           if existing.commander.is_none() && grp.commander.is_some() {
@@ -3151,6 +3152,7 @@ impl SessionManager {
               existing.member_roles = group.member_roles;
               existing.workflow_mode = group.workflow_mode;
               existing.max_relay_hops = group.max_relay_hops;
+              existing.discussion_rounds = group.discussion_rounds;
               existing.commander = group.commander;
               existing.cross_member_context = group.cross_member_context;
               existing.shared_context = group.shared_context;

@@ -154,6 +154,7 @@ pub fn build_commander_synthesis_instruction(
   max_rounds: u8,
   user_goal: &str,
   results: &[(String, String, Result<String, String>)],
+  discussion: &[(String, String)],
   is_hark: bool,
 ) -> String {
   let goal_clip: String = user_goal.trim().chars().take(1000).collect();
@@ -180,6 +181,16 @@ pub fn build_commander_synthesis_instruction(
     }
   }
   let joined = parts.join("\n\n");
+  let discussion_block = if discussion.is_empty() {
+    String::new()
+  } else {
+    let transcript = truncate_discussion_transcript(discussion, 6000);
+    if is_hark {
+      format!("\n\n各位同事刚才互相讨论的记录如下（请留意其中的分歧与已达成的共识）：\n{transcript}")
+    } else {
+      format!("\n\n成员自由讨论记录（汇总时请体现其中的共识与分歧点，分歧未决的要说明取舍理由）：\n{transcript}")
+    }
+  };
 
   if is_hark {
     let round_hint = if round < max_rounds {
@@ -188,7 +199,7 @@ pub fn build_commander_synthesis_instruction(
       "请直接综合以上各位同事提交的内容，为我整理输出最终完整的成品答案（不要再写 `@A:` 分配行）。"
     };
     return format!(
-      "原始需求：\n{goal_clip}\n\n各位协作者提交的内容如下：\n{joined}\n\n{round_hint}"
+      "原始需求：\n{goal_clip}\n\n各位协作者提交的内容如下：\n{joined}{discussion_block}\n\n{round_hint}"
     );
   }
 
@@ -207,7 +218,84 @@ pub fn build_commander_synthesis_instruction(
     )
   };
   format!(
-    "用户目标：\n{goal_clip}\n\n各协作者回传结果：\n{joined}\n\n{round_hint}"
+    "用户目标：\n{goal_clip}\n\n各协作者回传结果：\n{joined}{discussion_block}\n\n{round_hint}"
+  )
+}
+
+/// 把讨论发言拼成带发言人标识的记录，超长时保留最近发言并标注截断，
+/// 避免讨论上下文撑爆单个成员的上下文窗口。
+pub fn truncate_discussion_transcript(entries: &[(String, String)], max_chars: usize) -> String {
+  let rendered: Vec<String> = entries
+    .iter()
+    .map(|(speaker, content)| {
+      let body: String = content.trim().chars().take(2000).collect();
+      format!("【{speaker}】{body}")
+    })
+    .collect();
+  let total: usize = rendered.iter().map(|line| line.chars().count() + 2).sum();
+  if total <= max_chars {
+    return rendered.join("\n\n");
+  }
+  let mut kept: Vec<String> = Vec::new();
+  let mut used = 0usize;
+  for line in rendered.iter().rev() {
+    let len = line.chars().count() + 2;
+    if used + len > max_chars && !kept.is_empty() {
+      break;
+    }
+    used += len;
+    kept.push(line.clone());
+  }
+  kept.reverse();
+  format!("（更早的讨论发言已截断，仅保留最近 {} 条）\n\n{}", kept.len(), kept.join("\n\n"))
+}
+
+/// 自由讨论阶段发给某位成员的指令：带上其他成员的初步结果与此前讨论发言，
+/// 鼓励反驳/补充/追问。推进由系统按轮次驱动，不依赖成员自觉 @。
+#[allow(clippy::too_many_arguments)]
+pub fn build_discussion_instruction(
+  user_goal: &str,
+  self_label: &str,
+  worker_results: &[(String, String, Result<String, String>)],
+  discussion: &[(String, String)],
+  discussion_round: u8,
+  total_discussion_rounds: u8,
+  is_hark: bool,
+) -> String {
+  let goal_clip: String = user_goal.trim().chars().take(1000).collect();
+  let mut parts = Vec::with_capacity(worker_results.len());
+  for (slot, label, res) in worker_results {
+    let header = if is_hark {
+      format!("### 协作者{slot} 的初步结果")
+    } else {
+      let clean_label = label.trim().trim_start_matches('@');
+      if clean_label.is_empty() {
+        format!("### 协作者 @{slot} 的初步结果")
+      } else {
+        format!("### @{clean_label} 的初步结果")
+      }
+    };
+    match res {
+      Ok(txt) => {
+        let body: String = txt.trim().chars().take(1500).collect();
+        parts.push(format!("{header}\n{body}"));
+      }
+      Err(err) => parts.push(format!("{header}\n[执行失败: {err}]")),
+    }
+  }
+  let joined = parts.join("\n\n");
+  let transcript = if discussion.is_empty() {
+    "（你是本轮第一个发言的，还没有其他人的讨论发言）".to_string()
+  } else {
+    truncate_discussion_transcript(discussion, 6000)
+  };
+  if is_hark {
+    return format!(
+      "原始需求：\n{goal_clip}\n\n各位同事已经各自完成了一部分，初步结果如下：\n{joined}\n\n刚才的讨论记录：\n{transcript}\n\n现在请你谈谈看法（第 {discussion_round}/{total_discussion_rounds} 轮讨论）：指出其他人结果里的问题或遗漏、补充你认为缺失的内容、或者对有分歧的地方说明你支持哪种做法及理由。直接说你的观点即可，不要重复你已经提交过的内容，也不要重新分配任务。"
+    );
+  }
+  format!(
+    "你正在参加一个多成员协作群聊的自由讨论阶段（第 {discussion_round}/{total_discussion_rounds} 轮），你的名字是「{self_label}」。\n\n用户目标：\n{goal_clip}\n\n各成员的初步结果：\n{joined}\n\n此前的讨论发言：\n{transcript}\n\n请你自由发言：可以反驳或质疑其他成员的观点、补充遗漏、指出风险，也可以用 @成员名 追问某位成员。直接说观点和理由，不要重复你已提交的初步结果，不要重新拆解派活；没有新观点时简短说明你认同谁的方案即可。"
   )
 }
 
@@ -881,4 +969,43 @@ mod tests {
       "安排如下：\n@brave.heart.jie@gmail.com(Muse): 负责框架\n@小李：负责文档\n请@brave.heart.jie@gmail.com(Muse)注意保留 @API 和 user@A.com 原样。"
     );
   }
+  #[test]
+  fn discussion_transcript_truncates_to_recent_entries() {
+    let entries: Vec<(String, String)> = (0..10)
+      .map(|i| (format!("成员{i}"), "观".repeat(500)))
+      .collect();
+    let out = truncate_discussion_transcript(&entries, 1200);
+    assert!(out.contains("已截断"));
+    assert!(out.contains("成员9"));
+    assert!(!out.contains("成员0"));
+    let short = truncate_discussion_transcript(&entries[..2], 6000);
+    assert!(!short.contains("已截断"));
+    assert!(short.contains("【成员0】"));
+  }
+
+  #[test]
+  fn discussion_instruction_includes_results_and_prior_speech() {
+    let results = vec![
+      ("A".to_string(), "小明".to_string(), Ok("方案一".to_string())),
+      ("B".to_string(), "小红".to_string(), Err("超时".to_string())),
+    ];
+    let discussion = vec![("小明".to_string(), "我觉得方案一更稳".to_string())];
+    let prompt = build_discussion_instruction("做个计划", "小红", &results, &discussion, 1, 2, false);
+    assert!(prompt.contains("自由讨论"));
+    assert!(prompt.contains("方案一"));
+    assert!(prompt.contains("【小明】我觉得方案一更稳"));
+    assert!(prompt.contains("执行失败"));
+  }
+
+  #[test]
+  fn synthesis_instruction_includes_discussion() {
+    let results = vec![("A".to_string(), "小明".to_string(), Ok("产出".to_string()))];
+    let discussion = vec![("小红".to_string(), "反对方案一".to_string())];
+    let prompt = build_commander_synthesis_instruction(1, 1, "目标", &results, &discussion, false);
+    assert!(prompt.contains("自由讨论记录"));
+    assert!(prompt.contains("反对方案一"));
+    let plain = build_commander_synthesis_instruction(1, 1, "目标", &results, &[], false);
+    assert!(!plain.contains("自由讨论记录"));
+  }
+
 }

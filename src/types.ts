@@ -699,7 +699,7 @@ export interface GroupChatMessage {
   replyToId?: string | null;
   task?: {
     userMsgId: string;
-    kind: "reply" | "a2a_relay" | "commander_plan" | "commander_worker" | "commander_summary";
+    kind: "reply" | "a2a_relay" | "commander_plan" | "commander_worker" | "commander_discussion" | "commander_summary";
     submissionUnconfirmed?: boolean;
     dotReceipt?: object;
     awaitDispatch?: boolean;
@@ -718,6 +718,7 @@ export interface GroupChatRecord {
   memberRoles: GroupMemberRole[];
   workflowMode?: GroupWorkflowMode;
   maxRelayHops?: number;
+  discussionRounds?: number;
   commander?: AccountKey | null;
   threadBindings?: GroupThreadBinding[];
   crossMemberContext?: boolean;

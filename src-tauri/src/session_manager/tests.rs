@@ -345,6 +345,7 @@
       }],
       workflow_mode: GroupWorkflowMode::Parallel,
       max_relay_hops: 2,
+        discussion_rounds: 2,
       commander: None,
       thread_bindings: Vec::new(),
       cross_member_context: true,
@@ -702,6 +703,7 @@
         member_roles: vec![],
         workflow_mode: GroupWorkflowMode::A2aRelay,
         max_relay_hops: 2,
+        discussion_rounds: 2,
         commander: None,
         thread_bindings: vec![GroupThreadBinding {
           member: k3.clone(),
@@ -726,7 +728,7 @@
     assert!(full.contains("ClaudeCLI"));
 
     let wf_snap = mgr
-      .update_group_workflow("g-hybrid-1".to_string(), GroupWorkflowMode::Review, 3, None, None, None, None)
+      .update_group_workflow("g-hybrid-1".to_string(), GroupWorkflowMode::Review, 3, None, None, None, None, None)
       .await
       .unwrap();
     assert_eq!(wf_snap.group_chats[0].workflow_mode, GroupWorkflowMode::Review);
@@ -869,6 +871,7 @@
       member_roles: Vec::new(),
       workflow_mode: GroupWorkflowMode::Parallel,
       max_relay_hops: 2,
+        discussion_rounds: 2,
       commander: None,
       thread_bindings: Vec::new(),
       cross_member_context: true,
@@ -1001,6 +1004,7 @@
       member_roles: Vec::new(),
       workflow_mode: GroupWorkflowMode::Parallel,
       max_relay_hops: 2,
+        discussion_rounds: 2,
       commander: None,
       thread_bindings: Vec::new(),
       cross_member_context: true,
@@ -1135,6 +1139,7 @@
         member_roles: vec![],
         workflow_mode: GroupWorkflowMode::Parallel,
         max_relay_hops: 2,
+        discussion_rounds: 2,
         commander: None,
         thread_bindings: vec![],
         cross_member_context: true,
@@ -1625,6 +1630,7 @@
       member_roles: Vec::new(),
       workflow_mode: GroupWorkflowMode::Commander,
       max_relay_hops: 2,
+        discussion_rounds: 2,
       commander: Some(k_arch.clone()),
       thread_bindings: Vec::new(),
       cross_member_context: true,
@@ -1733,6 +1739,7 @@
       member_roles: Vec::new(),
       workflow_mode: GroupWorkflowMode::Parallel,
       max_relay_hops: 2,
+        discussion_rounds: 2,
       commander: None,
       thread_bindings: Vec::new(),
       cross_member_context: true,
@@ -2059,6 +2066,7 @@
       member_roles: Vec::new(),
       workflow_mode: GroupWorkflowMode::Parallel,
       max_relay_hops: 2,
+        discussion_rounds: 2,
       commander: None,
       thread_bindings: Vec::new(),
       cross_member_context: true,
@@ -2233,7 +2241,7 @@
     assert_eq!(p_seen, "继续");
 
     mgr
-      .update_group_workflow(group_id.clone(), GroupWorkflowMode::Parallel, 2, None, Some(false), None, None)
+      .update_group_workflow(group_id.clone(), GroupWorkflowMode::Parallel, 2, None, Some(false), None, None, None)
       .await
       .unwrap();
     {
@@ -2264,7 +2272,7 @@
     assert!(!p_quote.contains("alice"));
 
     mgr
-      .update_group_workflow(group_id.clone(), GroupWorkflowMode::Parallel, 2, None, Some(true), None, None)
+      .update_group_workflow(group_id.clone(), GroupWorkflowMode::Parallel, 2, None, Some(true), None, None, None)
       .await
       .unwrap();
     {

@@ -15449,3 +15449,19 @@ body.wx-split-dragging {
   gap: 8px;
   font-size: 12px;
 }
+
+.group-mention-all-btn {
+  width: auto;
+  min-width: 0;
+  padding: 0 10px;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  border-radius: 999px;
+}
+.mobile-shell .group-mention-all-btn {
+  width: auto;
+  min-width: 0;
+  padding: 0 10px;
+  border-radius: 999px;
+}
