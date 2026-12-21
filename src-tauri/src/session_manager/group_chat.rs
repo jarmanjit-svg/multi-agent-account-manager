@@ -2451,8 +2451,10 @@ impl SessionManager {
       };
       let text = Self::completed_group_reply_text(group, message)
         .ok_or_else(|| "本轮仍有成员在执行或待确认，请处理后再汇总".to_string())?;
-      let result = if message.status == GroupReplyStatus::Done {
+      let result = if message.status == GroupReplyStatus::Done && !text.trim().is_empty() {
         Ok(text)
+      } else if message.status == GroupReplyStatus::Done {
+        Err("成员回复为空（服务器返回了空内容）".to_string())
       } else {
         Err(message.error.clone().unwrap_or_else(|| "成员尚未完成".to_string()))
       };

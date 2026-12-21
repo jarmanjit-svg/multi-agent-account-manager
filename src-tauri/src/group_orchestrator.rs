@@ -1,4 +1,4 @@
-use crate::storage::AccountKey;
+use crate::storage::{AccountKey, GroupReplyStatus};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,6 +187,81 @@ pub fn build_fallback_broadcast_tasks(
       ),
     })
     .collect()
+}
+
+
+/// 把成员未回复的技术原因翻译成群里能看懂的大白话，禁止静默失败。
+pub fn plain_member_failure_reason(
+  status: &GroupReplyStatus,
+  error: Option<&str>,
+  content_empty: bool,
+) -> String {
+  let err = error.unwrap_or("").trim();
+  match status {
+    GroupReplyStatus::NeedsAuth => {
+      "登录已失效，请重新登录这个账号后再试".to_string()
+    }
+    GroupReplyStatus::WaitingApproval => {
+      "等待审批确认，请在该成员的回复卡片上点批准后继续".to_string()
+    }
+    GroupReplyStatus::Done if content_empty => "回复为空（服务器返回了空内容）".to_string(),
+    GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming => {
+      "会话忙或尚未启动，等待后仍未开始回复".to_string()
+    }
+    _ => {
+      if err.contains("startup_not_ready") {
+        "服务器未就绪，自动重试后仍失败".to_string()
+      } else if err.contains("已手动停止") {
+        "已被手动停止".to_string()
+      } else if err.contains("超时") || err.to_ascii_lowercase().contains("timeout") {
+        "回复超时（等太久没等到完整回复）".to_string()
+      } else if err.contains("登录") || err.contains("Cookie") || err.contains("凭据") {
+        format!("登录态异常：{}", err.chars().take(120).collect::<String>())
+      } else if err.is_empty() {
+        "发送失败，服务器没有返回回复".to_string()
+      } else {
+        format!("发送失败：{}", err.chars().take(160).collect::<String>())
+      }
+    }
+  }
+}
+
+/// 是否值得自动催答一次：登录失效/等待审批/手动停止催了也没用，不催；
+/// 超时、空回复、发送失败、服务器未就绪则催一次。
+pub fn should_nudge_member(
+  status: &GroupReplyStatus,
+  error: Option<&str>,
+  content_empty: bool,
+) -> bool {
+  match status {
+    GroupReplyStatus::NeedsAuth | GroupReplyStatus::WaitingApproval => false,
+    GroupReplyStatus::Done => content_empty,
+    GroupReplyStatus::Queued
+    | GroupReplyStatus::Sending
+    | GroupReplyStatus::Streaming => true,
+    GroupReplyStatus::Error => {
+      !error.unwrap_or("").contains("已手动停止")
+    }
+  }
+}
+
+/// 催答指令：明确 @ 到本人、复述原任务。原请求可能已被服务器接受时
+/// 要求成员先确认、不要重复执行同一任务，避免答两遍。
+pub fn build_nudge_instruction(
+  target_label: &str,
+  original_instruction: &str,
+  submission_unconfirmed: bool,
+) -> String {
+  let label = target_label.trim().trim_start_matches('@');
+  let task_clip: String = original_instruction.trim().chars().take(3000).collect();
+  let dedup = if submission_unconfirmed {
+    "\n注意：上一条请求可能已经送达。如果你已经在处理或已经回复过，请不要重复执行，只需把结果再发一次；如果还没开始，请现在直接完成。"
+  } else {
+    ""
+  };
+  format!(
+    "@{label}，你还没回复指挥官派给你的任务，请现在直接回答，不要只确认收到。{dedup}\n\n原任务如下：\n{task_clip}"
+  )
 }
 
 pub fn build_commander_synthesis_instruction(
@@ -1489,4 +1564,31 @@ mod tests {
     assert!(!plain.contains("自由讨论记录"));
   }
 
+  #[test]
+  fn member_failure_reasons_are_plain_and_nudge_rules() {
+    use crate::storage::GroupReplyStatus as St;
+    assert!(plain_member_failure_reason(&St::NeedsAuth, Some("401"), false).contains("重新登录"));
+    assert!(!should_nudge_member(&St::NeedsAuth, Some("401"), false));
+    assert!(plain_member_failure_reason(&St::WaitingApproval, None, false).contains("审批"));
+    assert!(!should_nudge_member(&St::WaitingApproval, None, false));
+    assert!(plain_member_failure_reason(
+      &St::Error, Some("Muse chat.stream 返回 HTTP 502: startup_not_ready"), false
+    ).contains("服务器未就绪"));
+    assert!(should_nudge_member(&St::Error, Some("startup_not_ready"), false));
+    assert!(plain_member_failure_reason(&St::Done, None, true).contains("回复为空"));
+    assert!(should_nudge_member(&St::Done, None, true));
+    assert!(!should_nudge_member(&St::Done, None, false));
+    assert!(!should_nudge_member(&St::Error, Some("已手动停止接力"), false));
+    assert!(plain_member_failure_reason(&St::Error, Some("请求超时"), false).contains("超时"));
+  }
+
+  #[test]
+  fn nudge_instruction_mentions_member_and_dedups() {
+    let inst = build_nudge_instruction("小明", "@小明，指挥官已派活给你。子任务：写报告", true);
+    assert!(inst.starts_with("@小明，你还没回复指挥官派给你的任务"));
+    assert!(inst.contains("不要重复执行"));
+    assert!(inst.contains("写报告"));
+    let plain = build_nudge_instruction("小明", "子任务", false);
+    assert!(!plain.contains("不要重复执行"));
+  }
 }

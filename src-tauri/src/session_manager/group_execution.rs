@@ -3488,6 +3488,60 @@ impl SessionManager {
       workers
   }
 
+  /// 在群聊里发一条指挥官系统提示（成员未回复原因、催答、转派等），
+  /// 确保失败可见、不静默。同轮同文案不重复发（断点恢复防刷屏）。
+  #[allow(clippy::too_many_arguments)]
+  pub(super) async fn post_commander_notice(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    sender: &AccountKey,
+    sender_name: &str,
+    content: String,
+    stage_label: String,
+    round: u8,
+  ) {
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let Some(g_idx) = locked.store.group_chats.iter().position(|g| g.id == group_id) else {
+        return;
+      };
+      let exists = locked.store.group_chats[g_idx].messages.iter().any(|m| {
+        m.hop_depth == round && m.task.is_none() && m.content == content
+      });
+      if exists {
+        return;
+      }
+      locked.store.group_chats[g_idx].messages.push(GroupChatMessage {
+        id: Uuid::new_v4().hyphenated().to_string(),
+        role: "assistant".to_string(),
+        sender: Some(sender.clone()),
+        sender_name: sender_name.to_string(),
+        content,
+        created_at_ms: now_ms(),
+        status: GroupReplyStatus::Done,
+        targets: Vec::new(),
+        error: None,
+        stage_label: Some(stage_label),
+        hop_depth: round,
+        auto_routed_channel: None,
+        media: Vec::new(),
+        pending_approval: None,
+        remote_id: None,
+        note_actions: Vec::new(),
+        reply_to_id: None,
+        task: None,
+      });
+      if locked.persist_metadata().is_err() {
+        locked.store.group_chats[g_idx].messages.pop();
+        return;
+      }
+      self.mark_store_dirty();
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+  }
+
   #[allow(clippy::too_many_arguments)]
   pub(super) async fn run_group_commander_pipeline(
     self: Arc<Self>,
@@ -3777,6 +3831,7 @@ impl SessionManager {
 
       if let Some((snapshot, jobs)) = worker_jobs {
         self.emit_snapshot(&app, &snapshot);
+        let dispatched_jobs = jobs.clone();
         let worker_futs = jobs.into_iter().enumerate().map(|(idx, (member, msg_id, instruction))| {
           let manager = &self;
           let app = &app;
@@ -3800,6 +3855,203 @@ impl SessionManager {
         }
         });
         futures_util::future::join_all(worker_futs).await;
+
+        // 成员未回复处理：原因大白话进群 + 自动催答一次 + 仍失败转派补答。
+        // 登录失效/等待审批不催答（催了也没用），直接提示用户处理。
+        if self.group_stop_version(&group_id) == stop_ver {
+          // (member, msg_id, instruction, alias, status, error, content_empty, unconfirmed)
+          let mut failures: Vec<(
+            AccountKey, String, String, String, GroupReplyStatus, Option<String>, bool, bool,
+          )> = Vec::new();
+          let mut succeeded: Vec<(AccountKey, String)> = Vec::new();
+          {
+            let locked = self.inner.lock().await;
+            if let Some(group) = locked.store.group_chats.iter().find(|g| g.id == group_id) {
+              for (member, msg_id, instruction) in &dispatched_jobs {
+                let Some(message) = group.messages.iter().find(|m| &m.id == msg_id) else {
+                  continue;
+                };
+                let content_empty = message.content.trim().is_empty();
+                if message.status == GroupReplyStatus::Done && !content_empty {
+                  succeeded.push((member.clone(), message.sender_name.clone()));
+                } else {
+                  failures.push((
+                    member.clone(),
+                    msg_id.clone(),
+                    instruction.clone(),
+                    message.sender_name.clone(),
+                    message.status.clone(),
+                    message.error.clone(),
+                    content_empty,
+                    message.task.as_ref().is_some_and(|t| t.submission_unconfirmed),
+                  ));
+                }
+              }
+            }
+          }
+          let mut still_failed: Vec<(AccountKey, String, String, String)> = Vec::new();
+          for (member, msg_id, instruction, alias, status, error, content_empty, unconfirmed)
+            in failures
+          {
+            if self.group_stop_version(&group_id) != stop_ver {
+              break;
+            }
+            let reason = crate::group_orchestrator::plain_member_failure_reason(
+              &status, error.as_deref(), content_empty,
+            );
+            let label = if member.provider_id.is_hark() {
+              workers.iter().find(|w| w.key == member)
+                .map(|w| format!("协作者{}", w.slot))
+                .unwrap_or_else(|| alias.clone())
+            } else {
+              alias.clone()
+            };
+            if !crate::group_orchestrator::should_nudge_member(
+              &status, error.as_deref(), content_empty,
+            ) {
+              self.post_commander_notice(
+                &app, &group_id, &actual_cmd_key, &commander_alias,
+                format!("⚠️ @{label} 未回复：{reason}。本轮将用其他成员的结果继续讨论与汇总。"),
+                format!("成员状态 · R{round}"), round,
+              ).await;
+              // 等待审批时不转派（批准后原任务会继续）；登录失效可转派补答
+              if status != GroupReplyStatus::WaitingApproval {
+                still_failed.push((member, msg_id, instruction, label));
+              }
+              continue;
+            }
+            self.post_commander_notice(
+              &app, &group_id, &actual_cmd_key, &commander_alias,
+              format!("⚠️ @{label} 未回复：{reason}。已自动催答一次，请 @{label} 现在直接回答。"),
+              format!("成员状态 · R{round}"), round,
+            ).await;
+            let nudge = crate::group_orchestrator::build_nudge_instruction(
+              &label, &instruction, unconfirmed,
+            );
+            // 催答前把原消息状态重置为排队，界面可见「等待回复」
+            self.update_group_message_state(
+              &app, &group_id, &msg_id, GroupReplyStatus::Queued,
+              Some(String::new()), Some(None), false,
+            ).await;
+            let nudged = self.run_group_member_turn_with_failover(
+              &app, &group_id, &member, &msg_id, &user_msg_id, &raw_user_content,
+              Some(&nudge), None, None, round, None,
+            ).await;
+            let ok_now = {
+              let locked = self.inner.lock().await;
+              locked.store.group_chats.iter().find(|g| g.id == group_id)
+                .and_then(|g| g.messages.iter().find(|m| m.id == msg_id))
+                .is_some_and(|m| {
+                  m.status == GroupReplyStatus::Done && !m.content.trim().is_empty()
+                })
+            };
+            if nudged.is_some() && ok_now {
+              succeeded.push((member.clone(), alias.clone()));
+              self.post_commander_notice(
+                &app, &group_id, &actual_cmd_key, &commander_alias,
+                format!("✅ @{label} 催答后已回复，继续进入讨论与汇总。"),
+                format!("成员状态 · R{round}"), round,
+              ).await;
+            } else {
+              let (st2, err2, empty2) = {
+                let locked = self.inner.lock().await;
+                locked.store.group_chats.iter().find(|g| g.id == group_id)
+                  .and_then(|g| g.messages.iter().find(|m| m.id == msg_id))
+                  .map(|m| (m.status.clone(), m.error.clone(), m.content.trim().is_empty()))
+                  .unwrap_or((GroupReplyStatus::Error, None, true))
+              };
+              let reason2 = crate::group_orchestrator::plain_member_failure_reason(
+                &st2, err2.as_deref(), empty2,
+              );
+              self.post_commander_notice(
+                &app, &group_id, &actual_cmd_key, &commander_alias,
+                format!("⚠️ @{label} 催答后仍未回复：{reason2}。"),
+                format!("成员状态 · R{round}"), round,
+              ).await;
+              if st2 != GroupReplyStatus::WaitingApproval {
+                still_failed.push((member, msg_id, instruction, label));
+              }
+            }
+          }
+          // 转派补答：仍失败的任务交给一位已成功回复的成员补答，不整场卡死。
+          // 没有成功成员时不补答，汇总时会说明谁没答。
+          for (failed_member, _failed_msg, instruction, failed_label) in still_failed {
+            if self.group_stop_version(&group_id) != stop_ver {
+              break;
+            }
+            let Some((sub_key, sub_alias)) = succeeded.iter()
+              .find(|(k, _)| *k != failed_member)
+              .cloned()
+            else {
+              continue;
+            };
+            let sub_label = if sub_key.provider_id.is_hark() {
+              workers.iter().find(|w| w.key == sub_key)
+                .map(|w| format!("协作者{}", w.slot))
+                .unwrap_or_else(|| sub_alias.clone())
+            } else {
+              sub_alias.clone()
+            };
+            self.post_commander_notice(
+              &app, &group_id, &actual_cmd_key, &commander_alias,
+              format!("🔁 @{failed_label} 的任务已转派给 @{sub_label} 补答，请 @{sub_label} 直接完成并回复。"),
+              format!("成员状态 · R{round}"), round,
+            ).await;
+            let cover_instruction = format!(
+              "@{sub_label}，@{failed_label} 未能回复指挥官派的任务，现转派给你补答，请直接完成并回复。\n\n原任务如下：\n{}",
+              instruction.trim().chars().take(3000).collect::<String>()
+            );
+            let cover_msg_id = Uuid::new_v4().hyphenated().to_string();
+            let created = {
+              let mut locked = self.inner.lock().await;
+              let Some(g_idx) = locked.store.group_chats.iter().position(|g| g.id == group_id)
+              else {
+                break;
+              };
+              let mut reply_task = GroupReplyTask::new(
+                &user_msg_id, &raw_user_content, GroupTaskKind::CommanderWorker,
+              );
+              reply_task.instruction = Some(cover_instruction.clone());
+              if let Some(w) = workers.iter().find(|w| w.key == sub_key) {
+                reply_task.worker_label = Some((w.slot.clone(), w.display_tag.clone()));
+              }
+              locked.store.group_chats[g_idx].messages.push(GroupChatMessage {
+                id: cover_msg_id.clone(),
+                role: "assistant".to_string(),
+                sender: Some(sub_key.clone()),
+                sender_name: sub_alias.clone(),
+                content: String::new(),
+                created_at_ms: now_ms(),
+                status: GroupReplyStatus::Queued,
+                targets: Vec::new(),
+                error: None,
+                stage_label: Some(format!("转派补答 · R{round}")),
+                hop_depth: round,
+                auto_routed_channel: None,
+                media: Vec::new(),
+                pending_approval: None,
+                remote_id: None,
+                note_actions: Vec::new(),
+                reply_to_id: None,
+                task: Some(Box::new(reply_task)),
+              });
+              if locked.persist_metadata().is_err() {
+                locked.store.group_chats[g_idx].messages.pop();
+                None
+              } else {
+                self.mark_store_dirty();
+                Some(Self::snapshot_from_locked(&locked))
+              }
+            };
+            if let Some(snap) = created {
+              self.emit_snapshot(&app, &snap);
+              let _ = self.run_group_member_turn_with_failover(
+                &app, &group_id, &sub_key, &cover_msg_id, &user_msg_id, &raw_user_content,
+                Some(&cover_instruction), None, None, round, None,
+              ).await;
+            }
+          }
+        }
       }
 
 
@@ -3939,8 +4191,9 @@ impl SessionManager {
                 Self::snapshot_from_locked(&locked)
               };
               self.emit_snapshot(&app, &created);
-              // 成员未登录/发送失败时跳过该成员，讨论继续，不整场卡死
-              if let Some((_, reply)) = self
+              // 成员未登录/发送失败时跳过该成员，讨论继续，不整场卡死；
+              // 但原因必须进群聊界面，不许静默跳过。
+              let disc_reply = self
                 .run_group_member_turn_with_failover(
                   &app,
                   &group_id,
@@ -3954,11 +4207,27 @@ impl SessionManager {
                   round,
                   None,
                 )
-                .await
-              {
-                let reply = reply.trim().to_string();
-                if !reply.is_empty() {
-                  transcript.push((participant.alias.clone(), reply));
+                .await;
+              match disc_reply {
+                Some((_, reply)) if !reply.trim().is_empty() => {
+                  transcript.push((participant.alias.clone(), reply.trim().to_string()));
+                }
+                _ => {
+                  let (st, err, empty) = {
+                    let locked = self.inner.lock().await;
+                    locked.store.group_chats.iter().find(|g| g.id == group_id)
+                      .and_then(|g| g.messages.iter().find(|m| m.id == d_msg_id))
+                      .map(|m| (m.status.clone(), m.error.clone(), m.content.trim().is_empty()))
+                      .unwrap_or((GroupReplyStatus::Error, None, true))
+                  };
+                  let reason = crate::group_orchestrator::plain_member_failure_reason(
+                    &st, err.as_deref(), empty,
+                  );
+                  self.post_commander_notice(
+                    &app, &group_id, &actual_cmd_key, &commander_alias,
+                    format!("⚠️ @{self_label} 本轮讨论未发言：{reason}。已跳过，讨论继续。"),
+                    format!("成员状态 · R{round}"), round,
+                  ).await;
                 }
               }
             }
@@ -4052,9 +4321,39 @@ impl SessionManager {
           return;
         };
         let group = &locked.store.group_chats[g_idx];
-        let Ok(worker_outcomes) = Self::commander_worker_results(group, &user_msg_id, round)
-        else {
-          return;
+        let worker_outcomes = match Self::commander_worker_results(group, &user_msg_id, round) {
+          Ok(outcomes) => outcomes,
+          Err(_) => {
+            // 汇总被挡住（成员等待审批/仍在执行）必须在群里说明，不许静默结束
+            let waiting: Vec<String> = group.messages.iter()
+              .filter(|m| m.hop_depth == round && m.task.as_ref().is_some_and(|t| {
+                t.kind == GroupTaskKind::CommanderWorker && t.user_msg_id == user_msg_id
+              }))
+              .filter(|m| matches!(
+                m.status,
+                GroupReplyStatus::WaitingApproval | GroupReplyStatus::Queued
+                  | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
+              ))
+              .map(|m| {
+                let reason = crate::group_orchestrator::plain_member_failure_reason(
+                  &m.status, m.error.as_deref(), m.content.trim().is_empty(),
+                );
+                format!("@{}（{reason}）", m.sender_name)
+              })
+              .collect();
+            drop(locked);
+            if !waiting.is_empty() {
+              self.post_commander_notice(
+                &app, &group_id, &actual_cmd_key, &commander_alias,
+                format!(
+                  "⏸️ 指挥官汇总暂停：{}。处理完成后将继续汇总；也可以点停止结束本轮。",
+                  waiting.join("、")
+                ),
+                format!("成员状态 · R{round}"), round,
+              ).await;
+            }
+            return;
+          }
         };
         let discussion_entries =
           Self::commander_discussion_entries(group, &user_msg_id, round);
