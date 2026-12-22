@@ -1884,10 +1884,38 @@ impl SessionManager {
           None
         };
         let (mention_all, mentioned) = Self::parse_at_mentions(&trimmed, &eligible_members);
-        let has_explicit_targets = target_members.as_ref().is_some_and(|v| !v.is_empty())
-          || auto_channels.as_ref().is_some_and(|v| !v.is_empty())
-          || mention_all
-          || !mentioned.is_empty();
+        // 指挥官路由判定：显式目标只有指挥官本人（@指挥官 / chips 只选了
+        // 指挥官）时照常走指挥官流水线，不能只把普通消息发给指挥官——
+        // 那样指挥官回复里文本 @ 其他 AI，成员根本收不到派发、不搭理人。
+        let routing_workflow_mode = if active_template.is_some() || linked_task_card_id.is_some() {
+          GroupWorkflowMode::A2aRelay
+        } else {
+          locked.store.group_chats[g_idx].workflow_mode
+        };
+        let commander_key_for_routing = if routing_workflow_mode == GroupWorkflowMode::Commander {
+          locked.store.group_chats[g_idx]
+            .commander
+            .as_ref()
+            .filter(|key| eligible_members.iter().any(|(member, _)| member == *key))
+            .cloned()
+            .or_else(|| eligible_members.first().map(|(member, _)| member.clone()))
+        } else {
+          None
+        };
+        let chip_targets: Vec<AccountKey> = target_members
+          .clone()
+          .unwrap_or_default()
+          .into_iter()
+          .filter_map(|k| Self::normalize_group_member_key(&k))
+          .collect();
+        let commander_routing = crate::group_orchestrator::classify_commander_routing(
+          routing_workflow_mode == GroupWorkflowMode::Commander,
+          mention_all,
+          &mentioned,
+          &chip_targets,
+          auto_channels.as_ref().is_some_and(|v| !v.is_empty()),
+          commander_key_for_routing.as_ref(),
+        );
         let effective_target_members = if let Some(ref tpl) = active_template {
           let step0_member = tpl
             .steps
@@ -1962,7 +1990,50 @@ impl SessionManager {
         locked.store.group_chats[g_idx].messages.push(user_msg);
 
         let total_targets = target_accounts.len();
-        let starts_commander = workflow_mode == GroupWorkflowMode::Commander && !has_explicit_targets;
+        let starts_commander = workflow_mode == GroupWorkflowMode::Commander
+          && commander_routing == crate::group_orchestrator::CommanderRouting::Pipeline;
+        // 手动直达必须明示：用户 @了其他成员/@全体时不走指挥官派活，
+        // 不说清的话用户会以为指挥官没派活、成员不搭理人。
+        let mut manual_direct_notice_count = 0usize;
+        if workflow_mode == GroupWorkflowMode::Commander
+          && commander_routing == crate::group_orchestrator::CommanderRouting::ManualDirect
+        {
+          let (notice_sender, notice_name) = commander_key_for_routing
+            .as_ref()
+            .and_then(|key| {
+              eligible_members
+                .iter()
+                .find(|(member, _)| member == key)
+                .map(|(member, alias)| (member.clone(), alias.clone()))
+            })
+            .or_else(|| {
+              target_accounts
+                .first()
+                .map(|(key, alias, _)| (key.clone(), alias.clone()))
+            })
+            .unwrap_or_else(|| (eligible_members[0].0.clone(), eligible_members[0].1.clone()));
+          locked.store.group_chats[g_idx].messages.push(GroupChatMessage {
+            id: Uuid::new_v4().hyphenated().to_string(),
+            role: "assistant".to_string(),
+            sender: Some(notice_sender),
+            sender_name: notice_name,
+            content: "ℹ️ 本次为手动直达指定成员，不走指挥官派活：被 @ 的成员会直接回复。想让指挥官拆解派活，直接发消息或只 @指挥官即可。".to_string(),
+            created_at_ms: ts,
+            status: GroupReplyStatus::Done,
+            targets: Vec::new(),
+            error: None,
+            stage_label: Some("手动直达提示".to_string()),
+            hop_depth: 0,
+            auto_routed_channel: None,
+            media: Vec::new(),
+            pending_approval: None,
+            remote_id: None,
+            note_actions: Vec::new(),
+            reply_to_id: None,
+            task: None,
+          });
+          manual_direct_notice_count = 1;
+        }
         let first_owner_pair = target_accounts
           .first()
           .map(|(k, alias, _)| (k.clone(), alias.clone()));
@@ -2069,7 +2140,7 @@ impl SessionManager {
 
         if let Err(error) = locked.persist_metadata() {
           let messages = &mut locked.store.group_chats[g_idx].messages;
-          messages.truncate(messages.len() - jobs.len() - 1);
+          messages.truncate(messages.len() - jobs.len() - 1 - manual_direct_notice_count);
           if created_auto_card {
             locked.store.group_chats[g_idx].task_cards.pop();
           }
@@ -3354,6 +3425,35 @@ impl SessionManager {
         persist,
       )
       .await
+  }
+
+  /// 设置成员气泡的 stage_label（界面药丸文案），返回旧值供恢复。
+  /// 用于账号串行锁排队时显示「排队等该账号上一轮结束」，不许静默等。
+  pub(super) async fn set_group_message_stage_label(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    stage_label: Option<String>,
+  ) -> Option<Option<String>> {
+    let (prev, snap) = {
+      let mut locked = self.inner.lock().await;
+      let message = locked
+        .store
+        .group_chats
+        .iter_mut()
+        .find(|group| group.id == group_id)?
+        .messages
+        .iter_mut()
+        .find(|message| message.id == msg_id)?;
+      if message.stage_label == stage_label {
+        return Some(message.stage_label.clone());
+      }
+      let prev = std::mem::replace(&mut message.stage_label, stage_label);
+      (prev, Self::snapshot_from_locked(&locked))
+    };
+    self.emit_snapshot(app, &snap);
+    Some(prev)
   }
 
   #[cfg(desktop)]

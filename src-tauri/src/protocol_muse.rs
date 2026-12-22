@@ -6145,6 +6145,32 @@ fn side_chat_account_lock(account_uuid: &str) -> Arc<tokio::sync::Mutex<()>> {
   )
 }
 
+/// 同账号串行锁最长排队等待。超时按发送失败处理（群聊走提示/催答），
+/// 不许无限静默排队让成员看起来「不搭理人」。
+pub const SIDE_CHAT_LOCK_WAIT_TIMEOUT_SECS: u64 = 180;
+
+async fn acquire_side_chat_account_lock(
+  account_uuid: &str,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+  let lock = side_chat_account_lock(account_uuid);
+  match tokio::time::timeout(
+    Duration::from_secs(SIDE_CHAT_LOCK_WAIT_TIMEOUT_SECS),
+    lock.lock_owned(),
+  )
+  .await
+  {
+    Ok(guard) => Ok(guard),
+    Err(_) => Err(format!(
+      "排队等该账号上一轮结束超时（{SIDE_CHAT_LOCK_WAIT_TIMEOUT_SECS} 秒，该账号一直忙），本次未发送"
+    )),
+  }
+}
+
+/// 该账号串行锁当前是否被占用（供群聊气泡显示排队文案）。
+pub fn side_chat_account_busy(account_uuid: &str) -> bool {
+  side_chat_account_lock(account_uuid).try_lock().is_err()
+}
+
 pub const BRAIN_SIDE_CHAT_TITLE: &str = "叠号内置大脑旁聊";
 
 pub async fn send_side_chat_prompt(
@@ -6167,7 +6193,10 @@ pub async fn send_side_chat_prompt_with_title(
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
   }
-  let _side_chat_guard = side_chat_account_lock(account_uuid).lock_owned().await;
+  let _side_chat_guard = match acquire_side_chat_account_lock(account_uuid).await {
+    Ok(guard) => guard,
+    Err(err) => return ProtocolOutcome::FallbackWebView(err),
+  };
   let client = match build_protocol_http_client(proxy_url, 30) {
     Ok(c) => c,
     Err(e) => return ProtocolOutcome::FallbackWebView(e),
@@ -6459,7 +6488,10 @@ pub async fn send_group_session_stream_reply(
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
   }
-  let _side_chat_guard = side_chat_account_lock(account_uuid).lock_owned().await;
+  let _side_chat_guard = match acquire_side_chat_account_lock(account_uuid).await {
+    Ok(guard) => guard,
+    Err(err) => return ProtocolOutcome::FallbackWebView(err),
+  };
   let client = match build_protocol_http_client(proxy_url, 30) {
     Ok(c) => c,
     Err(e) => return ProtocolOutcome::FallbackWebView(e),
@@ -6541,7 +6573,10 @@ pub async fn send_side_chat_stream_reply(
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
   }
-  let _side_chat_guard = side_chat_account_lock(account_uuid).lock_owned().await;
+  let _side_chat_guard = match acquire_side_chat_account_lock(account_uuid).await {
+    Ok(guard) => guard,
+    Err(err) => return ProtocolOutcome::FallbackWebView(err),
+  };
   let client = match build_protocol_http_client(proxy_url, 30) {
     Ok(c) => c,
     Err(e) => return ProtocolOutcome::FallbackWebView(e),
@@ -7374,7 +7409,10 @@ where
   if request_node_id.is_empty() {
     return MuseStudioOutcome::FailedBeforeSubmit("缺少 request_node_id".to_string());
   }
-  let _side_chat_guard = side_chat_account_lock(&params.account_uuid).lock_owned().await;
+  let _side_chat_guard = match acquire_side_chat_account_lock(&params.account_uuid).await {
+    Ok(guard) => guard,
+    Err(err) => return MuseStudioOutcome::FailedBeforeSubmit(err),
+  };
   let client = match build_protocol_http_client(params.proxy_url.as_ref(), 30) {
     Ok(c) => c,
     Err(e) => return MuseStudioOutcome::FailedBeforeSubmit(e),

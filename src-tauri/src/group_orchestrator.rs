@@ -9,6 +9,8 @@ pub struct CommanderWorker {
   pub provider_short: String,
   pub display_tag: String,
   pub role: Option<String>,
+  /// 登录邮箱（账号改名前 alias 往往就是邮箱）。指挥官按旧名 @邮箱 时靠它匹配。
+  pub email: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,7 +211,9 @@ pub fn plain_member_failure_reason(
       "会话忙或尚未启动，等待后仍未开始回复".to_string()
     }
     _ => {
-      if err.contains("startup_not_ready") {
+      if err.contains("排队等该账号上一轮结束超时") {
+        "排队等该账号上一轮结束超时（该账号一直忙，本次未发送）".to_string()
+      } else if err.contains("startup_not_ready") {
         "服务器未就绪，自动重试后仍失败".to_string()
       } else if err.contains("已手动停止") {
         "已被手动停止".to_string()
@@ -243,6 +247,154 @@ pub fn should_nudge_member(
       !error.unwrap_or("").contains("已手动停止")
     }
   }
+}
+
+/// 指挥官模式下用户消息的路由判定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommanderRouting {
+  /// 走指挥官流水线（拆解派活 + 讨论 + 汇总）。
+  Pipeline,
+  /// 手动直达指定成员，不走指挥官派活（需在群里明示）。
+  ManualDirect,
+  /// 非指挥官模式，不适用。
+  NotCommander,
+}
+
+/// 判定指挥官模式路由：无显式目标、或显式目标只有指挥官本人
+/// （@指挥官 / 目标 chips 只选了指挥官）时照常走流水线——否则指挥官
+/// 只收到普通消息、回复里文本 @ 其他 AI，成员根本收不到派发。
+/// 显式目标包含其他成员、@全体或自动选号渠道时维持手动直达。
+/// 正文 @ 优先于 chips（与 resolve_group_dispatch_targets_locked 一致）。
+pub fn classify_commander_routing(
+  is_commander_mode: bool,
+  mention_all: bool,
+  mentioned: &[AccountKey],
+  chip_targets: &[AccountKey],
+  has_auto_channels: bool,
+  commander_key: Option<&AccountKey>,
+) -> CommanderRouting {
+  if !is_commander_mode {
+    return CommanderRouting::NotCommander;
+  }
+  if mention_all || has_auto_channels {
+    return CommanderRouting::ManualDirect;
+  }
+  let explicit: &[AccountKey] = if mentioned.is_empty() {
+    chip_targets
+  } else {
+    mentioned
+  };
+  if explicit.is_empty() {
+    return CommanderRouting::Pipeline;
+  }
+  match commander_key {
+    Some(cmd) if explicit.iter().all(|k| k == cmd) => CommanderRouting::Pipeline,
+    _ => CommanderRouting::ManualDirect,
+  }
+}
+
+/// 残留气泡僵死判定：Queued/Sending/Streaming 且创建超过 10 分钟。
+/// 气泡没有 updated_at 字段，用 created_at_ms（派发时刻）作代理；
+/// 成员单轮硬超时本就 ≤10 分钟量级，超过即视为僵死需回收。
+pub fn is_stale_pending_bubble(
+  status: &GroupReplyStatus,
+  created_at_ms: u64,
+  now_ms: u64,
+) -> bool {
+  matches!(
+    status,
+    GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
+  ) && created_at_ms > 0
+    && now_ms.saturating_sub(created_at_ms) > 10 * 60 * 1000
+}
+
+/// 检测指挥官回复里 @ 了但没匹配上任何成员的提及（旧名/同名无法消歧/
+/// 被排除成员）。返回去重后的提及原文（不含 @），供群里提示未派发。
+/// @全体成员/@all、能匹配上成员（含邮箱旧名）的提及不报；
+/// 邮箱地址正文（foo@bar.com）不当提及。
+pub fn find_unmatched_commander_mentions(
+  reply: &str,
+  workers: &[CommanderWorker],
+  commander_key: &AccountKey,
+) -> Vec<String> {
+  const DELIMS: &[char] = &[
+    ' ', '\t', '\n', '\r', '：', ':', '，', ',', '。', '；', ';', '、', '）', ')', '】',
+    '」', '』', '"', '\'', '“', '”', '！', '!', '？', '?', '…', '*', '`', '#',
+  ];
+  let mut unmatched: Vec<String> = Vec::new();
+  let chars: Vec<(usize, char)> = reply.char_indices().collect();
+  let mut i = 0usize;
+  while i < chars.len() {
+    let (idx, ch) = chars[i];
+    i += 1;
+    if ch != '@' {
+      continue;
+    }
+    // 邮箱正文 foo@bar.com：@ 前是字母数字不当提及
+    if idx > 0
+      && reply[..idx]
+        .chars()
+        .next_back()
+        .is_some_and(|prev| prev.is_ascii_alphanumeric())
+    {
+      continue;
+    }
+    let after = &reply[idx + 1..];
+    let candidate: String = if let Some(rest) = after.strip_prefix('「').or_else(|| after.strip_prefix('『')) {
+      let close = if after.starts_with('「') { '」' } else { '』' };
+      match rest.find(close) {
+        Some(end) => rest[..end].trim().to_string(),
+        None => continue,
+      }
+    } else {
+      let mut token = String::new();
+      let mut paren_depth = 0i32;
+      for c in after.chars() {
+        if c == '（' || c == '(' {
+          paren_depth += 1;
+          token.push(c);
+          continue;
+        }
+        if (c == '）' || c == ')') && paren_depth > 0 {
+          paren_depth -= 1;
+          token.push(c);
+          if paren_depth == 0 {
+            break;
+          }
+          continue;
+        }
+        if paren_depth == 0 && (DELIMS.contains(&c) || c == '@') {
+          break;
+        }
+        token.push(c);
+        if token.chars().count() > 80 {
+          break;
+        }
+      }
+      token
+        .trim()
+        .trim_end_matches(['.', '。', '，', ',', '；', ';'])
+        .to_string()
+    };
+    if candidate.is_empty() || candidate.chars().count() > 80 {
+      continue;
+    }
+    if candidate == "全体成员"
+      || candidate == "全体"
+      || candidate == "所有人"
+      || candidate.eq_ignore_ascii_case("all")
+    {
+      continue;
+    }
+    let with_at = format!("@{candidate}");
+    if match_worker(&with_at, workers, commander_key, false).is_some() {
+      continue;
+    }
+    if !unmatched.iter().any(|u| u.eq_ignore_ascii_case(&candidate)) {
+      unmatched.push(candidate);
+    }
+  }
+  unmatched
 }
 
 /// 催答指令：明确 @ 到本人、复述原任务。原请求可能已被服务器接受时
@@ -531,6 +683,47 @@ fn match_worker<'a>(
     return None;
   }
 
+  // 2.5 登录邮箱匹配：账号改名前 alias 就是邮箱，指挥官可能按旧名
+  // @邮箱全称或 @邮箱前缀派活。邮箱全称精确匹配；前缀仅唯一时匹配。
+  let email_matches: Vec<&CommanderWorker> = workers
+    .iter()
+    .filter(|w| {
+      w.key != *commander_key
+        && w.email.as_deref().is_some_and(|email| {
+          let email = email.trim();
+          !email.is_empty()
+            && (email.eq_ignore_ascii_case(clean)
+              || email.eq_ignore_ascii_case(base_candidate))
+        })
+    })
+    .collect();
+  if email_matches.len() == 1 {
+    return Some(email_matches[0]);
+  }
+  if email_matches.len() > 1 {
+    return None;
+  }
+  if base_candidate.chars().count() >= 2 && !base_candidate.contains('@') {
+    let local_matches: Vec<&CommanderWorker> = workers
+      .iter()
+      .filter(|w| {
+        w.key != *commander_key
+          && w.email.as_deref().is_some_and(|email| {
+            email
+              .trim()
+              .split_once('@')
+              .is_some_and(|(local, _)| local.eq_ignore_ascii_case(base_candidate))
+          })
+      })
+      .collect();
+    if local_matches.len() == 1 {
+      return Some(local_matches[0]);
+    }
+    if local_matches.len() > 1 {
+      return None;
+    }
+  }
+
   // 3. Unique prefix match (e.g. Cue role name before "·" or partial unique prefix)
   let lower = base_candidate.to_ascii_lowercase();
   if lower.chars().count() >= 2 {
@@ -611,6 +804,15 @@ fn worker_mention_labels(w: &CommanderWorker) -> Vec<String> {
     if !provider.is_empty() {
       labels.push(format!("{alias}({provider})"));
       labels.push(format!("{alias}（{provider}）"));
+    }
+  }
+  // 登录邮箱（改名前旧名）也作点名标识，@邮箱全称/前缀都能派上
+  if let Some(email) = w.email.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+    labels.push(email.to_string());
+    if let Some((local, _)) = email.split_once('@') {
+      if local.chars().count() >= 2 {
+        labels.push(local.to_string());
+      }
     }
   }
   if !w.slot.trim().is_empty() {
@@ -1200,6 +1402,7 @@ mod tests {
       provider_short: provider_short.to_string(),
       display_tag: alias.to_string(),
       role: role.map(ToString::to_string),
+      email: None,
     }
   }
 
@@ -1218,6 +1421,7 @@ mod tests {
       provider_short: provider_short.to_string(),
       display_tag: display_tag.to_string(),
       role: role.map(ToString::to_string),
+      email: None,
     }
   }
 
@@ -1580,6 +1784,113 @@ mod tests {
     assert!(!should_nudge_member(&St::Done, None, false));
     assert!(!should_nudge_member(&St::Error, Some("已手动停止接力"), false));
     assert!(plain_member_failure_reason(&St::Error, Some("请求超时"), false).contains("超时"));
+  }
+
+  #[test]
+  fn commander_routing_only_commander_target_still_pipelines() {
+    let cmd = mk(ProviderId::muse(), "1");
+    let w1 = mk(ProviderId::muse(), "2");
+    // 无显式目标 → 流水线
+    assert_eq!(
+      classify_commander_routing(true, false, &[], &[], false, Some(&cmd)),
+      CommanderRouting::Pipeline
+    );
+    // 只 @指挥官 → 流水线（核心修复）
+    assert_eq!(
+      classify_commander_routing(true, false, std::slice::from_ref(&cmd), &[], false, Some(&cmd)),
+      CommanderRouting::Pipeline
+    );
+    // chips 只选指挥官 → 流水线
+    assert_eq!(
+      classify_commander_routing(true, false, &[], std::slice::from_ref(&cmd), false, Some(&cmd)),
+      CommanderRouting::Pipeline
+    );
+    // 正文 @指挥官 时残留 chips 选了别人也不抑制（正文优先，与派发解析一致）
+    assert_eq!(
+      classify_commander_routing(
+        true, false, std::slice::from_ref(&cmd), std::slice::from_ref(&w1), false, Some(&cmd)
+      ),
+      CommanderRouting::Pipeline
+    );
+    // @其他成员 / @指挥官+其他成员 / @全体 / 自动渠道 → 手动直达
+    assert_eq!(
+      classify_commander_routing(true, false, std::slice::from_ref(&w1), &[], false, Some(&cmd)),
+      CommanderRouting::ManualDirect
+    );
+    assert_eq!(
+      classify_commander_routing(true, false, &[cmd.clone(), w1.clone()], &[], false, Some(&cmd)),
+      CommanderRouting::ManualDirect
+    );
+    assert_eq!(
+      classify_commander_routing(true, true, &[], &[], false, Some(&cmd)),
+      CommanderRouting::ManualDirect
+    );
+    assert_eq!(
+      classify_commander_routing(true, false, std::slice::from_ref(&cmd), &[], true, Some(&cmd)),
+      CommanderRouting::ManualDirect
+    );
+    // 非指挥官模式不适用；指挥官未知时显式目标按手动直达
+    assert_eq!(
+      classify_commander_routing(false, false, &[], &[], false, Some(&cmd)),
+      CommanderRouting::NotCommander
+    );
+    assert_eq!(
+      classify_commander_routing(true, false, std::slice::from_ref(&w1), &[], false, None),
+      CommanderRouting::ManualDirect
+    );
+  }
+
+  #[test]
+  fn unmatched_mentions_detected_and_email_old_name_matches() {
+    let cmd = mk(ProviderId::muse(), "1");
+    let w1 = mk(ProviderId::muse(), "2");
+    let w2 = mk(ProviderId::hark(), "3");
+    let mut worker1 = cw(w1.clone(), "A", "小明", "Muse", None);
+    worker1.email = Some("xiaoming@example.com".to_string());
+    let workers = vec![worker1, cw(w2.clone(), "B", "小红", "Hark", None)];
+
+    // 改名前旧名（邮箱全称/前缀）能匹配，不报未匹配
+    assert!(find_unmatched_commander_mentions(
+      "@xiaoming@example.com: 写报告", &workers, &cmd
+    ).is_empty());
+    assert!(find_unmatched_commander_mentions(
+      "@xiaoming: 写报告", &workers, &cmd
+    ).is_empty());
+    // 正常 @成员、@全体成员不报
+    assert!(find_unmatched_commander_mentions(
+      "@小明: 写报告\n@全体成员: 都看一下", &workers, &cmd
+    ).is_empty());
+    // @不存在的旧名/被排除成员要报，去重
+    let unmatched = find_unmatched_commander_mentions(
+      "@老王: 你来做\n@小明: 你复核\n@老王: 再确认\n@「不存在的人」: 帮忙",
+      &workers, &cmd,
+    );
+    assert_eq!(unmatched, vec!["老王".to_string(), "不存在的人".to_string()]);
+    // 邮箱正文不当提及
+    assert!(find_unmatched_commander_mentions(
+      "联系我 foo@bar.com 即可", &workers, &cmd
+    ).is_empty());
+    // 邮箱旧名派活能解析成任务
+    let plan = parse_commander_plan("@xiaoming@example.com: 写一份报告", &workers, &cmd);
+    match plan {
+      CommanderPlan::Dispatch { tasks, .. } => {
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].target_member, w1);
+      }
+      other => panic!("expected dispatch via email old name, got {other:?}"),
+    }
+  }
+
+  #[test]
+  fn stale_pending_bubble_threshold() {
+    use crate::storage::GroupReplyStatus as St;
+    let now = 1_000_000_000u64;
+    assert!(is_stale_pending_bubble(&St::Queued, now - 11 * 60 * 1000, now));
+    assert!(is_stale_pending_bubble(&St::Streaming, now - 11 * 60 * 1000, now));
+    assert!(!is_stale_pending_bubble(&St::Sending, now - 9 * 60 * 1000, now));
+    assert!(!is_stale_pending_bubble(&St::Done, now - 60 * 60 * 1000, now));
+    assert!(!is_stale_pending_bubble(&St::Error, now - 60 * 60 * 1000, now));
+    assert!(!is_stale_pending_bubble(&St::Queued, 0, now));
   }
 
   #[test]

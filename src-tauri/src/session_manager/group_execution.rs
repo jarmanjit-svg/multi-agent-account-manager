@@ -461,7 +461,21 @@ impl SessionManager {
       }
     } else {
       let muse_group_title = format!("叠号群聊 · {group_name}");
-      self
+      // Muse 同账号串行锁被占用（单聊/旁聊/上一轮群聊在跑）时，
+      // 气泡明示排队；锁等待 180 秒超时在 protocol_muse 内按发送失败返回。
+      let queue_prev_label = if crate::protocol_muse::side_chat_account_busy(&base_key.uuid) {
+        self
+          .set_group_message_stage_label(
+            app,
+            group_id,
+            msg_id,
+            Some("排队等该账号上一轮结束".to_string()),
+          )
+          .await
+      } else {
+        None
+      };
+      let outcome = self
         .send_muse_group_protocol_with_tracking(
           &base_key,
           &muse_group_title,
@@ -473,7 +487,13 @@ impl SessionManager {
           Some(prog_tx.clone()),
           Some(&checkpoint),
         )
-        .await
+        .await;
+      if let Some(prev) = queue_prev_label {
+        self
+          .set_group_message_stage_label(app, group_id, msg_id, prev)
+          .await;
+      }
+      outcome
     };
     let outcome = auto_resolve_protocol_approvals(
       &member_key.provider_id,
@@ -1002,7 +1022,51 @@ impl SessionManager {
         let mut locked = self.inner.lock().await;
         Arc::clone(locked.group_member_locks.entry(base_account_key(member_key)).or_default())
       };
-      let guard = member_lock.lock_owned().await;
+      // 同账号串行锁排队必须可见：气泡文案明示排队，180 秒超时按发送
+      // 失败处理（指挥官流程会提示原因+催答），不许无限静默等。
+      let guard = match Arc::clone(&member_lock).try_lock_owned() {
+        Ok(guard) => guard,
+        Err(_) => {
+          let prev_label = self
+            .set_group_message_stage_label(
+              app,
+              group_id,
+              msg_id,
+              Some("排队等该账号上一轮结束".to_string()),
+            )
+            .await;
+          let acquired = tokio::time::timeout(
+            std::time::Duration::from_secs(180),
+            member_lock.lock_owned(),
+          )
+          .await;
+          if let Some(prev) = prev_label {
+            self
+              .set_group_message_stage_label(app, group_id, msg_id, prev)
+              .await;
+          }
+          match acquired {
+            Ok(guard) => guard,
+            Err(_) => {
+              self
+                .update_group_message_state(
+                  app,
+                  group_id,
+                  msg_id,
+                  GroupReplyStatus::Error,
+                  None,
+                  Some(Some(
+                    "排队等该账号上一轮结束超时（180 秒，该账号一直忙），本次未发送"
+                      .to_string(),
+                  )),
+                  true,
+                )
+                .await;
+              return None;
+            }
+          }
+        }
+      };
       let stopped_while_waiting = {
         let locked = self.inner.lock().await;
         let stopped = locked
@@ -3476,6 +3540,11 @@ impl SessionManager {
           .find(|mr| mr.member == *wk)
           .map(|mr| mr.role.trim().to_string())
           .filter(|r| !r.is_empty());
+        // 登录邮箱作改名前旧名标识，指挥官 @邮箱 时也能匹配派发
+        let email = Self::find_group_member_account_locked(locked, wk)
+          .and_then(|acc| acc.email.clone())
+          .map(|e| e.trim().to_string())
+          .filter(|e| !e.is_empty());
         workers.push(crate::group_orchestrator::CommanderWorker {
           key: wk.clone(),
           slot,
@@ -3483,6 +3552,7 @@ impl SessionManager {
           provider_short,
           display_tag,
           role: role_desc,
+          email,
         });
       }
       workers
@@ -3542,6 +3612,90 @@ impl SessionManager {
     self.emit_snapshot(app, &snap);
   }
 
+  /// 残留气泡僵死回收：本轮 CommanderWorker 气泡 Queued/Sending/Streaming
+  /// 超过 10 分钟未更新（以 created_at_ms 派发时刻为代理）置为 Error，
+  /// 返回 (member, msg_id, instruction) 供失败处理（提示/催答/转派），
+  /// 不再让流水线重入时静默 return 整场停住。
+  pub(super) async fn sweep_stale_commander_worker_bubbles(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    user_msg_id: &str,
+    round: u8,
+    raw_user_content: &str,
+    commander_key: &AccountKey,
+    commander_alias: &str,
+  ) -> Vec<(AccountKey, String, String)> {
+    let now = now_ms();
+    let (recovered, snap) = {
+      let mut locked = self.inner.lock().await;
+      let Some(g_idx) = locked.store.group_chats.iter().position(|g| g.id == group_id) else {
+        return Vec::new();
+      };
+      let mut recovered: Vec<(AccountKey, String, String, String)> = Vec::new();
+      for message in locked.store.group_chats[g_idx].messages.iter_mut() {
+        let is_worker = message.hop_depth == round
+          && message.task.as_ref().is_some_and(|task| {
+            task.kind == GroupTaskKind::CommanderWorker && task.user_msg_id == user_msg_id
+          });
+        if !is_worker
+          || !crate::group_orchestrator::is_stale_pending_bubble(
+            &message.status,
+            message.created_at_ms,
+            now,
+          )
+        {
+          continue;
+        }
+        let Some(sender) = message.sender.clone() else {
+          continue;
+        };
+        let instruction = message
+          .task
+          .as_ref()
+          .and_then(|task| task.instruction.clone())
+          .unwrap_or_else(|| raw_user_content.to_string());
+        message.status = GroupReplyStatus::Error;
+        message.error = Some(
+          "回复气泡僵死回收：超过 10 分钟未更新，已按发送失败处理".to_string(),
+        );
+        recovered.push((
+          sender,
+          message.id.clone(),
+          instruction,
+          message.sender_name.clone(),
+        ));
+      }
+      if recovered.is_empty() {
+        return Vec::new();
+      }
+      if locked.persist_metadata().is_err() {
+        return Vec::new();
+      }
+      self.mark_store_dirty();
+      (recovered, Self::snapshot_from_locked(&locked))
+    };
+    self.emit_snapshot(app, &snap);
+    let mut jobs = Vec::with_capacity(recovered.len());
+    for (member, msg_id, instruction, alias) in recovered {
+      self
+        .post_commander_notice(
+          app,
+          group_id,
+          commander_key,
+          commander_alias,
+          format!(
+            "⚠️ @{alias} 的回复已僵死（超过 10 分钟未更新），已回收为失败，接下来自动催答，催不动转派补答。"
+          ),
+          format!("成员状态 · R{round}"),
+          round,
+        )
+        .await;
+      jobs.push((member, msg_id, instruction));
+    }
+    jobs
+  }
+
   #[allow(clippy::too_many_arguments)]
   pub(super) async fn run_group_commander_pipeline(
     self: Arc<Self>,
@@ -3564,7 +3718,29 @@ impl SessionManager {
         lock
       })
     };
-    let Ok(_run_guard) = run_lock.try_lock() else { return };
+    let Ok(_run_guard) = run_lock.try_lock() else {
+      // 重入被拦截不许静默：群里明示流程已在运行、不会重复派活。
+      let commander_alias = {
+        let locked = self.inner.lock().await;
+        Self::resolve_member_alias_locked(&locked, &commander_key)
+          .unwrap_or_else(|| "指挥官".to_string())
+      };
+      self
+        .post_commander_notice(
+          &app,
+          &group_id,
+          &commander_key,
+          &commander_alias,
+          format!(
+            "ℹ️ 指挥官流程已在运行，本次重复触发已忽略（不会重复派活）。任务 {}",
+            user_msg_id.chars().take(8).collect::<String>()
+          ),
+          "指挥官状态".to_string(),
+          0,
+        )
+        .await;
+      return;
+    };
     let stop_ver = self.group_stop_version(&group_id);
     let (max_rounds, commander_alias, workers, saved_instruction) = {
       let mut locked = self.inner.lock().await;
@@ -3630,10 +3806,32 @@ impl SessionManager {
 
     let mut pending_plan =
       crate::group_orchestrator::parse_commander_plan(&first_reply, &workers, &actual_cmd_key);
+    let mut pending_reply = first_reply.clone();
 
     for round in start_round..=max_rounds {
       if self.group_stop_version(&group_id) != stop_ver {
         break;
+      }
+      // 指挥官 @了但没匹配上成员（旧名/同名/被排除成员）必须明示未派发，
+      // 不能让用户以为成员收到了却不搭理人。
+      for unmatched in crate::group_orchestrator::find_unmatched_commander_mentions(
+        &pending_reply,
+        &workers,
+        &actual_cmd_key,
+      ) {
+        self
+          .post_commander_notice(
+            &app,
+            &group_id,
+            &actual_cmd_key,
+            &commander_alias,
+            format!(
+              "⚠️ 指挥官 @{unmatched}，但没匹配到成员，未派发（可能是旧名、同名无法区分或该成员当前不可用）。请确认成员名字后重新发一次。"
+            ),
+            format!("成员状态 · R{round}"),
+            round,
+          )
+          .await;
       }
       let mut tasks = match pending_plan {
         crate::group_orchestrator::CommanderPlan::Dispatch { tasks, .. } => tasks,
@@ -3687,6 +3885,19 @@ impl SessionManager {
         })
       };
 
+      // 残留僵死气泡先回收为失败，回收的任务走提示/催答/转派，不静默停住
+      let recovered_jobs = self
+        .sweep_stale_commander_worker_bubbles(
+          &app,
+          &group_id,
+          &user_msg_id,
+          round,
+          &raw_user_content,
+          &actual_cmd_key,
+          &commander_alias,
+        )
+        .await;
+      let mut reentry_block_notice: Option<String> = None;
       let worker_jobs = {
         let mut locked = self.inner.lock().await;
         let Some(g_idx) = locked
@@ -3707,17 +3918,32 @@ impl SessionManager {
           })
         };
         if messages.iter().any(|message| same_round(message, GroupTaskKind::CommanderSummary)) {
-          return;
-        }
-        let already_dispatched = messages.iter().any(|message| same_round(message, GroupTaskKind::CommanderWorker));
-        if already_dispatched && messages.iter().any(|message|
-          same_round(message, GroupTaskKind::CommanderWorker) &&
-            matches!(message.status, GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming)
-        ) {
-          return;
-        }
-        if already_dispatched {
+          reentry_block_notice = Some(
+            "ℹ️ 本轮指挥官汇总已生成，本次重复触发已忽略（不会重复派活）。".to_string(),
+          );
           None
+        } else {
+        let already_dispatched = messages.iter().any(|message| same_round(message, GroupTaskKind::CommanderWorker));
+        let fresh_pending: Vec<String> = messages.iter()
+          .filter(|message|
+            same_round(message, GroupTaskKind::CommanderWorker) &&
+              matches!(message.status, GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming)
+          )
+          .map(|message| format!("@{}", message.sender_name))
+          .collect();
+        if already_dispatched && !fresh_pending.is_empty() && recovered_jobs.is_empty() {
+          reentry_block_notice = Some(format!(
+            "ℹ️ 本轮已派活，{} 仍在执行中，本次重复触发已忽略；等成员回复后将自动讨论与汇总。",
+            fresh_pending.join("、")
+          ));
+          None
+        } else if already_dispatched {
+          if recovered_jobs.is_empty() {
+            None
+          } else {
+            // 僵死回收的任务：不重发原请求，直接进失败处理（催答/转派）
+            Some((Self::snapshot_from_locked(&locked), recovered_jobs.clone(), true))
+          }
         } else {
         let previous_len = messages.len();
         let ts = now_ms();
@@ -3825,11 +4051,26 @@ impl SessionManager {
           locked.store.group_chats[g_idx].messages.truncate(previous_len);
           return;
         }
-        Some((Self::snapshot_from_locked(&locked), created))
+        Some((Self::snapshot_from_locked(&locked), created, false))
+        }
         }
       };
+      if let Some(notice) = reentry_block_notice {
+        self
+          .post_commander_notice(
+            &app,
+            &group_id,
+            &actual_cmd_key,
+            &commander_alias,
+            notice,
+            format!("指挥官状态 · R{round}"),
+            round,
+          )
+          .await;
+        return;
+      }
 
-      if let Some((snapshot, jobs)) = worker_jobs {
+      if let Some((snapshot, jobs, already_sent)) = worker_jobs {
         self.emit_snapshot(&app, &snapshot);
         let dispatched_jobs = jobs.clone();
         let worker_futs = jobs.into_iter().enumerate().map(|(idx, (member, msg_id, instruction))| {
@@ -3854,7 +4095,10 @@ impl SessionManager {
             .await
         }
         });
-        futures_util::future::join_all(worker_futs).await;
+        // 僵死回收的任务原请求可能已送达，不重发，直接走下面的失败处理
+        if !already_sent {
+          futures_util::future::join_all(worker_futs).await;
+        }
 
         // 成员未回复处理：原因大白话进群 + 自动催答一次 + 仍失败转派补答。
         // 登录失效/等待审批不催答（催了也没用），直接提示用户处理。
@@ -3885,6 +4129,24 @@ impl SessionManager {
                     content_empty,
                     message.task.as_ref().is_some_and(|t| t.submission_unconfirmed),
                   ));
+                }
+              }
+              // 僵死回收场景：本轮其他已成功成员也可作转派补答目标
+              for message in &group.messages {
+                let is_worker = message.hop_depth == round
+                  && message.status == GroupReplyStatus::Done
+                  && !message.content.trim().is_empty()
+                  && message.task.as_ref().is_some_and(|task| {
+                    task.kind == GroupTaskKind::CommanderWorker
+                      && task.user_msg_id == user_msg_id
+                  });
+                if !is_worker {
+                  continue;
+                }
+                if let Some(sender) = &message.sender {
+                  if !succeeded.iter().any(|(k, _)| k == sender) {
+                    succeeded.push((sender.clone(), message.sender_name.clone()));
+                  }
                 }
               }
             }
@@ -4437,6 +4699,7 @@ impl SessionManager {
       }
       pending_plan =
         crate::group_orchestrator::parse_commander_plan(&synth_reply, &workers, &actual_cmd_key);
+      pending_reply = synth_reply.clone();
     }
   }
 }

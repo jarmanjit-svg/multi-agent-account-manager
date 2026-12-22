@@ -14900,7 +14900,8 @@ function formatComposerHintText(
   members: Array<{ key: AccountKey; alias: string; categoryId: string }>,
   workflowMode: GroupWorkflowMode = "parallel",
   maxRelayHops = 2,
-  selectedAutoChannels: Array<{ id: string; label: string }> = []
+  selectedAutoChannels: Array<{ id: string; label: string }> = [],
+  commanderKey: AccountKey | null = null
 ): string {
   const inline = extractComposerAtMentions(draft, members);
   const modeSuffix =
@@ -14913,7 +14914,21 @@ function formatComposerHintText(
           : "";
   if (inline.hasMention) {
     if (inline.isAll) {
-      return t("检测到 @全体成员：将按排队限流向全员转发{0}", modeSuffix);
+      return workflowMode === "commander"
+        ? t("检测到 @全体成员：本次为手动直达全员，不走指挥官派活")
+        : t("检测到 @全体成员：将按排队限流向全员转发{0}", modeSuffix);
+    }
+    if (
+      workflowMode === "commander" &&
+      commanderKey &&
+      inline.targets.length > 0 &&
+      inline.targets.every((tk) => sameAccountKey(tk, commanderKey)) &&
+      selectedAutoChannels.length === 0
+    ) {
+      return t("只 @指挥官：照常走指挥官派活（拆解 → 成员执行 → 自由讨论 → 汇总）");
+    }
+    if (workflowMode === "commander") {
+      return t("检测到正文 @{0}：本次为手动直达指定成员，不走指挥官派活", inline.labels.join("、@"));
     }
     const inlineCats = new Set(
       inline.targets
@@ -14952,10 +14967,22 @@ function formatComposerHintText(
     if (workflowMode === "review" && parts.length >= 2) {
       return t("评审流顺序：{0}", formatReviewStageChain(parts));
     }
+    if (
+      workflowMode === "commander" &&
+      commanderKey &&
+      selectedTargets.length > 0 &&
+      selectedTargets.every((tk) => sameAccountKey(tk, commanderKey)) &&
+      !hasAuto
+    ) {
+      return t("只选了指挥官：照常走指挥官派活（拆解 → 成员执行 → 自由讨论 → 汇总）");
+    }
+    if (workflowMode === "commander") {
+      return t("已选 {0}：本次为手动直达指定成员，不走指挥官派活", parts.join("、"));
+    }
     return t("仅向 {0} 发送{1}", parts.join("、"), modeSuffix);
   }
   if (workflowMode === "commander") {
-    return t("指挥官模式：指挥官拆解派活，成员各自执行后进入自由讨论（轮数可在工具栏「讨论」处设置，0 为关闭），最后指挥官结合讨论共识与分歧汇总验收（最多 {0} 轮）；可用 @ 手动直达指定成员", maxRelayHops);
+    return t("指挥官模式：直接发消息即指挥官派活，只 @指挥官 也一样（拆解 → 成员执行 → 自由讨论 → 汇总，最多 {0} 轮）；@其他成员或 @全体成员为手动直达，不走指挥官派活", maxRelayHops);
   }
   if (workflowMode === "review") {
     return t("评审流模式：按成员顺序串行执行（初稿 → 交叉评审 → 综合定稿）；按顺序点选上方成员或在正文按顺序 @ 可自定义先后顺序");
@@ -15612,7 +15639,8 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
     composerMembers,
     workflowMode,
     maxRelayHops,
-    selectedAutoChannels
+    selectedAutoChannels,
+    activeGroup.commander ?? activeGroup.members[0] ?? null
   );
   const knowledgeCount =
     (activeGroup.sharedContext?.trim() ? 1 : 0) +
@@ -19286,6 +19314,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     groupSending = true;
     let replyToId: string | null = null;
     let ok = false;
+    let prevGroupTargets: AccountKey[] = [];
+    let prevGroupAutoChannels: string[] = [];
     try {
       const textFiles = files.filter((f) => !f.isBinary && f.textContent != null);
       const binFiles = files.filter((f) => f.isBinary && (f.dataBase64 != null || Boolean(f.localPath)));
@@ -19328,6 +19358,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       groupDrafts[gid] = "";
       groupAttachedFiles[gid] = [];
       groupReplyToMsgId[gid] = null;
+      // 发送后清零目标成员 chips 与自动渠道，避免上次选择残留，
+      // 下一条消息被误判手动直达、抑制指挥官流水线。失败时恢复。
+      prevGroupTargets = groupTargets[gid] ?? [];
+      prevGroupAutoChannels = groupAutoChannels[gid] ?? [];
+      groupTargets[gid] = [];
+      groupAutoChannels[gid] = [];
       render();
       restoreScrollPosition();
       ok = await callCommand("send_group_message", {
@@ -19351,6 +19387,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
         if (!groupReplyToMsgId[gid] && replyToId) {
           groupReplyToMsgId[gid] = replyToId;
+        }
+        if ((groupTargets[gid] ?? []).length === 0 && prevGroupTargets.length > 0) {
+          groupTargets[gid] = prevGroupTargets;
+        }
+        if ((groupAutoChannels[gid] ?? []).length === 0 && prevGroupAutoChannels.length > 0) {
+          groupAutoChannels[gid] = prevGroupAutoChannels;
         }
       }
       render();
@@ -19640,7 +19682,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         composerMembers,
         activeWorkflowMode,
         activeRelayHops,
-        validAutoLabels
+        validAutoLabels,
+        activeGroup.commander ?? activeGroup.members[0] ?? null
       );
     };
 
